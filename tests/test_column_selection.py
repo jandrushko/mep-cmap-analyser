@@ -202,9 +202,10 @@ def test_the_addon_join_accepts_either_core_table():
     assert _s2_core_prefix("sub-01_ses-1_trials.csv") == "sub-01_ses-1"
     assert _s2_core_prefix("sub-01_ses-1_trials_selected.csv") == "sub-01_ses-1"
 
-    src = (PKG / "stage2.py").read_text(encoding="utf-8")
+    # the join moved into the core with the rest of Second Level
+    src = (PKG / "group.py").read_text(encoding="utf-8")
     body = src[src.index("def _s2_join_addon_sidecars"):]
-    body = body[:body.index("\nclass ")]
+    body = body[:body.index("\ndef ", 10)]
     assert "_s2_core_prefix(base)" in body, \
         "the join must derive its prefix through the shared rule"
 

@@ -80,9 +80,11 @@ def test_the_shipped_demonstration_is_not_offered():
 def test_the_tag_rule_is_shared_by_picker_and_join():
     """If the picker derived names differently it would offer add-ons that
     never join and hide ones that do."""
-    src = (PKG / "stage2.py").read_text(encoding="utf-8")
+    # The join lives in the core (group.py) since Second Level's logic moved
+    # out of the Tk code; the property is unchanged.
+    src = (PKG / "group.py").read_text(encoding="utf-8")
     body = src[src.index("def _s2_join_addon_sidecars"):]
-    body = body[:body.index("\nclass ")]
+    body = body[:body.index("\ndef ", 10)]
     assert "tag = _s2_addon_tag(fn, prefix)" in body
     assert _s2_addon_tag(f"{PREFIX}_mepfeatx.csv", PREFIX) == "mepfeatx"
 
@@ -186,6 +188,18 @@ def _stage2_src():
     return (PKG / "stage2.py").read_text(encoding="utf-8")
 
 
+def _group_src():
+    # Second Level's logic, moved out of stage2.py's Tk class into the core;
+    # stage2.py keeps the window and calls it.
+    return (PKG / "group.py").read_text(encoding="utf-8")
+
+
+def _core_fn(name):
+    src = _group_src()
+    body = src[src.index(f"def {name}("):]
+    return body[:body.index("\ndef ", 10)] if "\ndef " in body[10:] else body
+
+
 def test_add_ons_are_on_by_default():
     """Every study built before this switch existed had them joined."""
     src = _stage2_src()
@@ -196,27 +210,30 @@ def test_add_ons_are_on_by_default():
 def test_the_join_is_skipped_not_undone_when_switched_off():
     """Joining and then dropping would let an unreadable sidecar fail a run
     that never wanted it."""
-    src = _stage2_src()
-    body = src[src.index("def _s2_run"):]
-    i_guard = body.index("if self._s2_addons_var.get():")
+    body = _core_fn("build_group_table")
+    i_guard = body.index("if include_addons:")
     i_join = body.index("_s2_join_addon_sidecars(")
     assert i_guard < i_join
+    # and the window hands its switch to that guard
+    src = _stage2_src()
+    run = src[src.index("def _s2_run"):]
+    assert "include_addons=bool(self._s2_addons_var.get())" in run[:run.index("\n    def ")]
 
 
 def test_the_design_file_records_what_the_table_contains():
     """A study rebuilt with a different source or add-on set is a different
     table, and nothing would have said which produced the manuscript."""
-    src = _stage2_src()
-    body = src[src.index("def _s2_save_design"):]
-    body = body[:body.index("def _s2_load_design")]
+    body = _core_fn("design_dict")
     for key in ('"column_source"', '"include_addons"', '"addon_allow"'):
         assert key in body
+    src = _stage2_src()
+    save = src[src.index("def _s2_save_design"):src.index("def _s2_load_design")]
+    assert "_G.design_dict(" in save
 
 
 def test_an_old_design_loads_as_the_defaults_it_was_built_under():
     """Absent keys must mean Full columns and add-ons on, not off."""
-    src = _stage2_src()
-    body = src[src.index("def _s2_load_design"):]
+    body = _core_fn("design_settings")
     assert 'design.get("include_addons", True)' in body
     assert 'else "Full"' in body
 
@@ -225,8 +242,7 @@ def test_the_old_source_name_still_loads():
     """The option was called "Selected" when the design file first learned to
     store it. A design saved then must rebuild the same table, not revert to
     Full without saying so."""
-    src = _stage2_src()
-    body = src[src.index("def _s2_load_design"):]
+    body = _core_fn("design_settings")
     assert '_src == "Selected"' in body
     assert '_src = "Trimmed"' in body
 
@@ -236,8 +252,7 @@ def test_the_source_value_is_spelt_the_same_everywhere():
     a mismatch would silently always read the full file."""
     src = _stage2_src()
     assert 'values=["Full", "Trimmed"]' in src
-    body = src[src.index("def _s2_resolve_source"):]
-    assert '!= "Trimmed"' in body[:1200]
+    assert '!= "Trimmed"' in _core_fn("resolve_source")
 
 
 def test_everything_ticked_is_stored_as_none_not_as_a_list():
@@ -252,6 +267,4 @@ def test_everything_ticked_is_stored_as_none_not_as_a_list():
 def test_the_report_distinguishes_excluded_from_none_found():
     """"No add-on columns" is otherwise ambiguous between "none were there"
     and "you turned them off"."""
-    src = _stage2_src()
-    body = src[src.index("def _s2_run"):]
-    assert "Add-on columns: excluded." in body
+    assert "Add-on columns: excluded." in _core_fn("summary_message")

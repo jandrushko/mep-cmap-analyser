@@ -103,6 +103,20 @@ def tool_version():
 
 CONFLICT_RE = re.compile(r"^(<{7}|={7}|>{7})(\s|$)", re.M)
 
+# The README's one-paragraph summary of an earlier minor series, such as
+# "**Point releases in the 1.4 series:** 1.4.1 kept ... 1.4.16 makes ...".
+# While that series is current the paragraph names the current release and
+# passes. Once the next minor release ships it is a closed record of the
+# past, like a "What's New in" heading, and it must not be rewritten to name
+# a release it does not describe. Only a series other than the current one is
+# skipped, so the live paragraph is still checked.
+SERIES_SUMMARY_RE = re.compile(r"Point releases in the (\d+\.\d+) series")
+
+
+def is_past_series_summary(line, want):
+    m = SERIES_SUMMARY_RE.search(line)
+    return bool(m) and m.group(1) != ".".join(want.split(".")[:2])
+
 
 def check_conflict_markers():
     """
@@ -221,6 +235,8 @@ def main():
         hits, bad = [], []
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if IGNORE_LINE.search(line):
+                continue
+            if is_past_series_summary(line, want):
                 continue
             found = VERSION_RE.findall(STRIP_NOISE.sub(" ", line))
             if not found:

@@ -361,6 +361,15 @@ def test_offset_requires_an_onset():
                              pre_ms=PRE_MS) is None
 
 
+def test_a_stored_offset_nobody_dragged_is_reviewed_not_manual():
+    """It still wins, but is not claimed as placed by hand: the Inspector
+    stores its automatic offset for every trial it shows."""
+    r = resolve_mep_offset(make_trial(seed=7), FS, onset_ms=TRUE_ONSET,
+                           manual_offset_ms=55.0, manual_dragged=False)
+    assert (r.offset_ms, r.source) == (55.0, "reviewed")
+    assert r.source in OFFSET_SOURCES
+
+
 def test_offset_precedence_manual_beats_csp():
     r = resolve_mep_offset(make_trial(seed=7), FS, onset_ms=TRUE_ONSET,
                            manual_offset_ms=41.0, csp_start_ms=55.0,

@@ -760,90 +760,9 @@ class FilterPreviewMixin:
         emg_f_full = emg_raw_full = None
         events_tfr = {}; events_td = {}
 
-        def _morlet_kernel(f0_hz, fs, s_samples, L=None):
-            s_samples = float(max(s_samples, 1e-9))
-            if L is None: L = int(np.ceil(12.0 * s_samples)) | 1
-            half = L//2; n = np.arange(-half, half+1); tt = n/fs
-            gauss = np.exp(-0.5*(n/s_samples)**2); carrier = np.exp(1j*2*np.pi*f0_hz*tt)
-            w = gauss*carrier
-            w /= np.sqrt(np.sum(np.abs(w)**2) + 1e-20)
-            return w
-
-        # ── Kernel FFT cache ──────────────────────────────────────────────────
-        # Pre-FFT'd Morlet kernels are cached keyed by (method, params, freqs, seg_len).
-        # Building a kernel takes ~0.1 ms; for 100 freqs × 30 trials that adds up.
-        # With caching: kernels are built once per unique (fs, freqs, params) combination
-        # and reused across all trials and all refreshes that share the same settings.
-        # The signal FFT is also shared across all frequencies, giving a further 3-4x
-        # speedup over calling fftconvolve() per frequency.
-        _tfr_kernel_cache: dict = {}
-
-        def _build_kernel_cache(freqs_arr, seg_len_n, method, w_cycles=6.0,
-                                fixed_ms=40.0, norm_scale=False):
-            """
-            Return a list of (N_fft, pad, kern_fft) tuples — one per frequency.
-            Uses next_fast_len for each kernel so FFT sizes are individually optimal.
-            Result is cached; subsequent calls with identical parameters are free.
-            """
-            from scipy.fft import next_fast_len, fft as _sfft
-            key = (method, round(w_cycles, 4), round(fixed_ms, 4),
-                   norm_scale, seg_len_n, tuple(np.round(freqs_arr, 4)))
-            if key in _tfr_kernel_cache:
-                return _tfr_kernel_cache[key]
-
-            entries = []
-            if method == "fixed":
-                s_const = (float(fixed_ms) / 1000.0 / 6.0) * fs
-                L_const = int(np.ceil(12.0 * s_const)) | 1
-            for f0 in freqs_arr:
-                if method == "cycles":
-                    s = (float(w_cycles) / (2.0 * np.pi * float(f0))) * fs
-                    wv = _morlet_kernel(f0, fs, s)
-                else:
-                    wv = _morlet_kernel(f0, fs, s_const, L=L_const)
-                wv_r = np.conj(wv[::-1])
-                pad = len(wv) // 2
-                N = next_fast_len(seg_len_n + 2 * pad + len(wv_r))
-                k_buf = np.zeros(N, dtype=np.complex128)
-                k_buf[:len(wv_r)] = wv_r
-                entries.append((N, pad, _sfft(k_buf)))
-            _tfr_kernel_cache[key] = entries
-            return entries
-
-        def _morlet_tfr_fast(x, freqs_arr, method, w_cycles=6.0,
-                             fixed_ms=40.0, norm_scale=False):
-            """
-            Compute Morlet TFR using cached kernel FFTs and per-frequency signal FFTs.
-
-            Each frequency uses its own optimal FFT size so there is no padding waste.
-            The signal FFT is recomputed per frequency (different N), but each call is
-            on the minimal-length array, which is faster than one large shared FFT.
-            """
-            from scipy.fft import fft as _sfft, ifft as _sifft
-            x = np.asarray(x, float)
-            n = x.size
-            entries = _build_kernel_cache(freqs_arr, n, method,
-                                          w_cycles, fixed_ms, norm_scale)
-            P = np.empty((len(freqs_arr), n), dtype=np.float64)
-            for i, (N, pad, KERN) in enumerate(entries):
-                s_buf = np.zeros(N, dtype=float)
-                seg_padded = np.pad(x, (pad, pad), 'reflect')
-                s_buf[:len(seg_padded)] = seg_padded
-                coef = _sifft(_sfft(s_buf) * KERN)
-                c = coef[pad:pad + n]
-                if norm_scale:
-                    s = (float(w_cycles) / (2.0 * np.pi * float(freqs_arr[i]))) * fs
-                    c = c / np.sqrt(max(s, 1e-12))
-                P[i, :] = np.abs(c) ** 2
-            return P
-
-        def _cycles_morlet_tfr(x, fs, freqs, w_cycles, norm_scale=False):
-            return _morlet_tfr_fast(x, np.asarray(freqs), "cycles",
-                                    w_cycles=w_cycles, norm_scale=norm_scale)
-
-        def _fixed_window_morlet_tfr(x, fs, freqs, fixed_ms):
-            return _morlet_tfr_fast(x, np.asarray(freqs), "fixed",
-                                    fixed_ms=fixed_ms)
+        # The wavelet maths lives in the core (mep_cmap.tfr), shared with the
+        # browser edition; moved unchanged from here.
+        from . import tfr as _tfr
 
         # ───────────────────────────── Build segments ──────────────────────────
         def _rebuild_segments_only():
@@ -1008,71 +927,25 @@ class FilterPreviewMixin:
                 desired_len = sb + sa
                 raw_segments = events_tfr[sel]
 
-                # Ensure uniform length by pad/trim to desired_len
-                segs = []
-                for seg,_t in raw_segments:
-                    seg = np.asarray(seg, float)
-                    if len(seg) == desired_len:
-                        segs.append(seg)
-                    elif len(seg) > desired_len:
-                        segs.append(seg[:desired_len])
-                    else:
-                        segs.append(np.pad(seg, (0, desired_len-len(seg)), mode="reflect"))
-
-                # Clamp requested freq range to (0, nyq]
-                fmin_req = float(tfr_fmin_var.get())
-                fmax_req = float(tfr_fmax_var.get())
-                fmin = max(1.0, min(fmin_req, nyq-1.0))
-                fmax = max(fmin+1.0, min(fmax_req, nyq))
-                n_freqs = 100
-
-                freqs = (np.logspace(np.log10(fmin), np.log10(fmax), n_freqs)
-                        if tfr_log_freq.get() else np.linspace(fmin, fmax, n_freqs))
+                # Uniform length, frequency grid, power (trial-averaged or one
+                # trial) and the dB baseline: mep_cmap.tfr, as before.
+                segs = _tfr.uniform_length([seg for seg, _t in raw_segments], desired_len)
+                freqs = _tfr.frequencies(tfr_fmin_var.get(), tfr_fmax_var.get(), nyq, tfr_log_freq.get())
                 w_cycles = float(tfr_cycles_var.get()); fixed_ms = float(tfr_fixed_ms.get())
-
-                # Average vs single-trial
-                if tfr_avg_trials.get():
-                    P_list=[]
-                    for s in segs:
-                        if tfr_method.get()=="eeglab":
-                            P_list.append(_fixed_window_morlet_tfr(s, fs, freqs, fixed_ms))
-                        else:
-                            P_list.append(_cycles_morlet_tfr(s, fs, freqs, w_cycles=w_cycles,
-                                                            norm_scale=bool(tfr_norm_scale.get())))
-                    P = np.mean(P_list, axis=0); trial_note = None
-                else:
+                cur = 0
+                if not tfr_avg_trials.get():
                     cur = int(self._preview_sel_trial.get(sel, 0))
                     cur = max(0, min(len(segs)-1, cur)); self._preview_sel_trial[sel] = cur
-                    s = segs[cur]
-                    if tfr_method.get()=="eeglab":
-                        P = _fixed_window_morlet_tfr(s, fs, freqs, fixed_ms)
-                    else:
-                        P = _cycles_morlet_tfr(s, fs, freqs, w_cycles=w_cycles,
-                                            norm_scale=bool(tfr_norm_scale.get()))
-                    trial_note = f"Trial {cur+1}/{len(segs)}"
-
-                # clamp to avoid log10(0)
-                P = np.maximum(P, eps)
-                t_axis = np.linspace(-pre_ms, post_ms, P.shape[1], endpoint=True)
-
-                # Baseline normalization (dB) with safe clamp
-                if tfr_baseline_norm.get():
-                    bmask = (t_axis >= -pre_ms) & (t_axis <= -pre_ms/2.0)
-                    if not bmask.any(): bmask = (t_axis >= -pre_ms) & (t_axis <= -2*pre_ms/3.0)
-                    B = np.maximum(P[:, bmask].mean(axis=1, keepdims=True), eps)
-                    P = 10.0*np.log10(P/B); power_unit="dB"
-                else:
-                    power_unit="a.u."
+                P, trial_note = _tfr.power(segs, fs, freqs, tfr_method.get(), w_cycles=w_cycles,
+                                           fixed_ms=fixed_ms, norm_scale=bool(tfr_norm_scale.get()),
+                                           average=bool(tfr_avg_trials.get()), trial=cur)
+                t_axis = _tfr.time_axis(pre_ms, post_ms, P.shape[1])
+                P, power_unit = _tfr.baseline(P, t_axis, pre_ms, bool(tfr_baseline_norm.get()))
 
                 current_P = P; current_freqs=freqs; current_times=t_axis
 
                 # Color scale FIRST
-                if tfr_colors_mode.get()=="robust":
-                    vmin=float(np.nanpercentile(P, 2.0)); vmax=float(np.nanpercentile(P, 98.0)); note=" (robust 2–98%)"
-                else:
-                    vmin=float(np.nanmin(P)); vmax=float(np.nanmax(P)); note=" (full range)"
-                if not np.isfinite(vmin) or not np.isfinite(vmax) or (vmin == vmax):
-                    vmin, vmax = (0.0, 1.0) if not np.isfinite(vmin+vmax) else (vmin-1.0, vmax+1.0)
+                vmin, vmax, note = _tfr.colour_limits(P, tfr_colors_mode.get())
 
                 # Build time and frequency bin edges
                 dt_edges = np.empty(P.shape[1] + 1, dtype=float)
@@ -1123,16 +996,8 @@ class FilterPreviewMixin:
                 # Marginal window & statistic
                 mstart=float(marg_start_ms_var.get()); mend=float(marg_end_ms_var.get())
                 ax_w._marg_art = [ax_w.axvspan(mstart, mend, color='k', alpha=0.08, lw=0)]
-                win=(t_axis >= mstart) & (t_axis <= mend)
-                if not np.any(win): win=(t_axis >= 0.0) & (t_axis <= post_ms)
-                W=P[:,win]
-                if marg_stat.get()=="max": marg=np.max(W,axis=1)
-                elif marg_stat.get()=="p95": marg=np.percentile(W,95,axis=1)
-                else: marg=np.mean(W,axis=1)
-
-                peak_idx=int(np.argmax(marg)); peak_freq=float(freqs[peak_idx])
-                marg_lin = np.power(10.0, marg/10.0) if tfr_baseline_norm.get() else (marg+0.0)
-                com_freq=float(np.sum(freqs*marg_lin)/np.sum(marg_lin))
+                marg, peak_freq, com_freq = _tfr.marginal(P, t_axis, freqs, mstart, mend, post_ms,
+                                                          marg_stat.get(), bool(tfr_baseline_norm.get()))
 
                 ax_m.set_xlim(freqs[0], min(freqs[-1], nyq))
                 if tfr_log_freq.get():

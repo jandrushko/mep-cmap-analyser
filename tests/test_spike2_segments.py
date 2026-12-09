@@ -46,7 +46,9 @@ def test_the_blocks_are_placed_at_their_real_start_times():
     """A stimulus timestamp must mean the same thing in the trace as in the
     file, so the gaps between blocks are zero-filled rather than closed up."""
     body = _body("extract_emg_waveform_and_fs")
-    assert "t_start" in body
+    # Block starts come through _seg_bounds, which reproduces a fully loaded
+    # segment's t_start now that the file is read lazily (test_spike2_lazy.py).
+    assert "_seg_bounds(sg)[0]" in body
     assert "np.zeros(total" in body
 
 
@@ -114,7 +116,7 @@ def test_a_single_block_recording_has_no_bounds():
 
 def test_every_event_in_a_block_is_measured_not_only_the_first():
     body = _body("get_epoch_bounds")
-    assert "for t in ch.times" in body
+    assert "for t in _loaded(ch).times" in body   # each event channel, loaded
 
 
 def test_an_event_outside_its_block_is_ignored():

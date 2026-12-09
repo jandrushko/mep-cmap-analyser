@@ -44,7 +44,9 @@ def test_the_auc_branch_does_not_require_a_manual_latency():
     chain = _auc_chain()
     i = chain.index("mep_offset_src in")
     cond = chain[max(0, i - 220):i]
-    assert "auto_lat is not None" in cond, (
+    # Measured from the reported onset (_onset_ms, resolve_reported_latency),
+    # which on an unreviewed trial is the detector's or the consensus's onset.
+    assert "_onset_ms is not None" in cond, (
         "the branch still requires a manual latency, so unreviewed trials "
         "with a detected onset are skipped")
 

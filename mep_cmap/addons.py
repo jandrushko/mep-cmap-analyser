@@ -380,3 +380,50 @@ def load_group_contexts(group_csv_path, config=None, log=print):
         figures_dir=os.path.join(results_dir, "figures"),
         config=dict(config or {}), bids_prefix=prefix, log=log)
     return [ctx]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Dataset columns an add-on setting can offer (choices_from)
+# ─────────────────────────────────────────────────────────────────────────────
+#: Identifiers and counts in a results table: numeric, but never a measure.
+NON_METRIC_COLS = frozenset({
+    "Segment", "Segment_Overall", "Trial", "Stim_Time(s)",
+    "Time_Since_Last_Stim(s)", "Reference_N", "EMGComp_N",
+    "k_trials_averaged",
+})
+
+
+def data_columns(folder, source):
+    """Numeric columns actually present in the dataset, for a setting's choices.
+
+    *source* is 'trial_columns' (first level: every *_trials.csv under
+    *folder*) or 'group_columns' (second level: group_level_LME_ready.csv).
+    The union across sessions is returned, so a column produced by only some
+    sessions is still offered; add-ons validate the choice at run time. Moved
+    here from the desktop's add-ons tab so the browser build offers the same
+    list; the tab keeps its cache around this.
+    """
+    cols = []
+    if folder and os.path.isdir(folder):
+        try:
+            import glob as _glob
+            import pandas as _pd
+            if source == "group_columns":
+                pattern = os.path.join(folder, "**", "group_level_LME_ready.csv")
+            else:
+                pattern = os.path.join(folder, "**", "*_trials.csv")
+            paths = sorted(_glob.glob(pattern, recursive=True))
+            for path in paths[:25]:          # cap: the tab must stay responsive
+                try:
+                    head = _pd.read_csv(path, nrows=200)
+                except Exception:
+                    continue
+                for c in head.columns:
+                    if c in cols or c in NON_METRIC_COLS:
+                        continue
+                    vals = _pd.to_numeric(head[c], errors="coerce")
+                    if vals.notna().mean() >= 0.5:
+                        cols.append(str(c))
+        except Exception:
+            cols = []
+    return cols

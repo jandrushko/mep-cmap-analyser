@@ -42,6 +42,7 @@ from scipy.stats import zscore
 from numpy.random import default_rng
 
 from .compat import _np_trapz, _np_ptp
+from . import outlier_decisions as _OD
 from .bids import _sanitise_bids_label, StudyMetadata
 from .utils import (_add_time_and_digmark, filename_token, long_path,
                     display_path, path_too_long_hint)
@@ -67,7 +68,8 @@ from .detection     import (compute_ptp, compute_rms, compute_auc,
                              DETECTION_DEFAULTS,
                              compute_bootstrap_threshold)
 from .normalisation import (compute_mmax, apply_normalisation,
-                            apply_emg_compensation, EXCLUDED_DECISIONS)
+                            apply_emg_compensation, EXCLUDED_DECISIONS,
+                            format_reference_type)
 
 def clamp_config_to_epoch_bounds(cfg, bounds):
     """Shrink a config's time windows to what a pre-epoched file contains.
@@ -337,6 +339,11 @@ class PipelineConfig:
     measure:         str  = ""
     # Normalisation
     reference_map:      dict  = field(default_factory=dict)
+    # How each normalised group's reference is summarised:
+    # {group_key: {"method": "mean"|"median"|"plateau", "tolerance": percent}}.
+    # A group missing here uses the plateau rule at plateau_tolerance, which
+    # is what sessions saved before the choice existed were run with.
+    reference_method_map: dict = field(default_factory=dict)
     mmax_file:          str   = ""
     plateau_tolerance:  float = 0.10
     # Additional visual channels for inspector
@@ -387,6 +394,10 @@ class PipelineConfig:
     nibs_record:           dict = None
     # Averaged-waveform analysis mode (analyse per-condition mean once)
     average_mode:          bool  = False
+    # Tab 1c "Compute AUC". Off means no area is measured and the AUC
+    # columns are written blank. Defaults on, as every run did before the
+    # checkbox reached the pipeline.
+    enable_auc:            bool  = True
     # Column selection for the narrowed COPY of trials.csv. None means no
     # narrowed file is written, which is what every run did before this and
     # what an unconfigured run still does. A list of group keys (see
@@ -962,7 +973,7 @@ def pipeline_detect_outliers(emg_segments, prestim_segments,
 def pipeline_review_outliers(stim_type, name, emg_segments, prestim_segments,
                               outlier_indices, ptps, rms_vals, rms_z, ptp_z,
                               cfg, fs, pre_ms, post_ms, unit,
-                              review_cb, log_callback):
+                              review_cb, log_callback, stim_times=None):
     """Run interactive outlier review (if enabled).
 
     Returns
@@ -974,7 +985,10 @@ def pipeline_review_outliers(stim_type, name, emg_segments, prestim_segments,
         {"file": name, "stim_type": stim_type, "index": oi,
          "emg_segment": emg_segments[oi], "prestim_segment": prestim_segments[oi],
          "rms": rms_vals[oi], "ptp": ptps[oi],
-         "z_rms": rms_z[oi],  "z_ptp": ptp_z[oi]}
+         "z_rms": rms_z[oi],  "z_ptp": ptp_z[oi],
+         # Identifies the trial when saved decisions are replayed.
+         "stim_time_s": (round(float(stim_times[oi]), 6)
+                         if stim_times is not None else None)}
         for oi in outlier_indices
     ]
     if not flagged or not cfg.enable_outlier_review:
@@ -1322,7 +1336,8 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
                                 ptp_start_idx, ptp_end_idx,
                                 fs, cfg: PipelineConfig,
                                 custom_labels, name, auto_onsets,
-                                log_callback=print, agreement_out=None):
+                                log_callback=print, agreement_out=None,
+                                kept_set=None, markers_out=None):
     """Per-trial quantification of PTP, latency, silent period and AUC.
 
     Returns
@@ -1351,6 +1366,7 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
     _ag_min_lat, _ag_max_lat = _ag_lat
     _agreement_warned = False
     _offset_warned = False
+    _offsets_set_aside = []     # stored offsets the silent-period start replaced
     # Condition median for the derivative-ratio member's peak-jitter gate.
     # Screened trials only, matching pipeline_detect_onsets.
     try:
@@ -1575,6 +1591,28 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
                         f"agreement columns will be blank.")
                     _agreement_warned = True
 
+        # ── The onset every measurement on this trial uses ──────────────
+        # The latency the trials file reports (resolve_reported_latency: a
+        # marker, then the consensus across detectors, then the selected
+        # detector), settled once, here, and used for the MEP offset and
+        # duration, the AUC window and the no-response rule below. These used
+        # the selected detector's onset while the column reported the
+        # consensus, so the AUC could start at an onset that was never reported
+        # and, where only the consensus found one, a reported latency came with
+        # a blank offset and AUC.
+        _onset_marked = (mk in segments_metadata
+                         and "onset_idx" in segments_metadata[mk])
+        _cons_lat = agreement.consensus_ms if agreement is not None else None
+        # Same rule the single-detector values are held to above: at or before
+        # the stimulus is a placeholder, not an onset.
+        if _cons_lat is not None and _cons_lat <= 0:
+            _cons_lat = None
+        _onset_dragged = ((segments_metadata.get(mk, {}).get("marker_source") or {})
+                          .get("onset_idx") == "manual")
+        _man_lat_val, _man_lat_src = resolve_reported_latency(
+            man_lat, _cons_lat, _onset_marked, dragged=_onset_dragged)
+        _onset_ms = _man_lat_val
+
         # ── MEP offset ───────────────────────────────────────────────────
         # One precedence rule, applied in one place: a manual marker wins;
         # otherwise, when cSP is enabled and detected, the end of the MEP and
@@ -1591,13 +1629,28 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
             if mk in segments_metadata and "mep_offset_idx" in segments_metadata[mk]:
                 _man_off = ((segments_metadata[mk]["mep_offset_idx"] - _insp_sb)
                             * 1000.0 / fs)
+            # During contraction the end of the MEP and the start of the
+            # silent period are one event, and the Inspector shows one marker
+            # for them (detection.offset_marker_field). Where a silent period
+            # is found, its start IS the offset: a stored offset -- typically
+            # one the Inspector stored automatically before the silent period
+            # was enabled for this type, and which no merged marker can show
+            # or correct -- no longer overrides it. Listed in the run log.
+            if (_man_off is not None and stim_type in cfg.csp_types
+                    and sp_mep_offset_ms is not None):
+                if abs(_man_off - sp_mep_offset_ms) > 1e-9:
+                    _offsets_set_aside.append(
+                        (idx + 1, round(_man_off, 2), sp_mep_offset_ms))
+                _man_off = None
             try:
                 _res = resolve_mep_offset(
                     seg, fs,
-                    onset_ms=man_lat,
+                    onset_ms=_onset_ms,
                     csp_start_ms=sp_mep_offset_ms,
                     csp_enabled=(stim_type in cfg.csp_types),
                     manual_offset_ms=_man_off,
+                    manual_dragged=((segments_metadata.get(mk, {}).get("marker_source") or {})
+                                    .get("mep_offset_idx") == "manual"),
                     pre_ms=_pre_type_ms,
                     search_end_ms=_post_type_ms,
                     min_duration_ms=cfg.mep_offset_min_duration_ms,
@@ -1626,13 +1679,28 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
         # one automatically and stores it, and the pipeline cannot tell a
         # seeded marker from a dragged one. An analyst who sees a response sets
         # the onset (drag it), and the offset then counts again.
-        if man_lat is None and auto_lat is None:
+        if _onset_ms is None:
             mep_offset_ms = mep_duration_ms = None
             mep_offset_src = "none"
 
+        # A stored AUC end that was linked to an offset the silent-period start
+        # replaced (above) follows the offset; one set independently stays.
+        # In the Inspector's sample positions, like the stored value it replaces.
+        _a1_follow = None
+        _md = segments_metadata.get(mk, {})
+        if (_offsets_set_aside and _offsets_set_aside[-1][0] == idx + 1
+                and _md.get("auc_end_idx") == _md.get("mep_offset_idx")
+                and mep_offset_ms is not None):
+            _a1_follow = _insp_sb + int(round(mep_offset_ms * fs / 1000.0))
+
         # ── AUC ──────────────────────────────────────────────────────────
+        _auc_win = None                     # the window measured, for markers_out
         auc_val = None
-        if man_lat is None and auto_lat is None:
+        if not getattr(cfg, "enable_auc", True):
+            # "Compute AUC" unticked on tab 1c: no area is measured, so the
+            # AUC columns are blank rather than filled regardless of it.
+            pass
+        elif _onset_ms is None:
             # No onset, no response, no area. The Inspector links the AUC to
             # the onset, and with none detected its window ran from the
             # placeholder at the stimulus to the artefact's settling point:
@@ -1641,8 +1709,9 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
         elif mk in segments_metadata and "auc_start_idx" in segments_metadata[mk]:
             # User-set or inspector-auto AUC window
             a0 = _ci(segments_metadata[mk]["auc_start_idx"])
-            a1 = _ci(segments_metadata[mk]["auc_end_idx"])
+            a1 = _ci(_a1_follow or segments_metadata[mk]["auc_end_idx"])
             auc_val = compute_auc(seg, a0, a1, fs)
+            _auc_win = (a0, a1)
             if auc_val is not None:
                 auc_vals_all.append(auc_val)
         elif mk in segments_metadata and \
@@ -1653,10 +1722,11 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
             a1 = _ci(segments_metadata[mk]["silent_start_idx"])
             if a1 > a0:
                 auc_val = float(_np_trapz(np.abs(seg[a0:a1]), dx=1 / fs))
+                _auc_win = (a0, a1)
                 auc_vals_all.append(auc_val)
         elif (mep_offset_ms is not None
-              and (man_lat is not None or auto_lat is not None)
-              and mep_offset_src in ("envelope", "csp_start", "manual")):
+              and _onset_ms is not None
+              and mep_offset_src in ("envelope", "csp_start", "manual", "reviewed")):
             # The response has a detected end, so the window can be closed.
             #
             # The end of the MEP is the end of the MEP however it was found:
@@ -1673,13 +1743,14 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
             # they matched none of the branches and silently lost their AUC.
             # Eleven of twenty B trials on one recording came out blank while
             # carrying a perfectly good latency and offset.
-            _lat_for_auc = man_lat if man_lat is not None else auto_lat
+            _lat_for_auc = _onset_ms
             a0 = _segs_sb + int(round(_lat_for_auc * fs / 1000.0))
             a1 = _segs_sb + int(round(mep_offset_ms * fs / 1000.0))
             a0 = min(max(0, a0), len(seg) - 1)
             a1 = min(max(0, a1), len(seg))
             if a1 > a0:
                 auc_val = compute_auc(seg, a0, a1, fs)
+                _auc_win = (a0, a1)
                 if auc_val is not None:
                     auc_vals_all.append(auc_val)
         elif mk not in segments_metadata and stim_type in cfg.csp_types:
@@ -1699,12 +1770,13 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
                     CspSettings.from_source(cfg),
                     second_peak_ms=_peak2ms,
                     pre_ms=_pre_type_ms)
-                if _csp is not None and auto_lat is not None:
-                    _onset_samp = _segs_sb + int(auto_lat * fs / 1000)
+                if _csp is not None and _onset_ms is not None:
+                    _onset_samp = _segs_sb + int(_onset_ms * fs / 1000)
                     _csp_start  = _csp[0]
                     if _csp_start > _onset_samp:
                         auc_val = float(_np_trapz(
                             np.abs(seg[_onset_samp:_csp_start]), dx=1/fs))
+                        _auc_win = (_onset_samp, _csp_start)
                         auc_vals_all.append(auc_val)
 
         # ── outlier / exclusion flags ────────────────────────────────────
@@ -1712,7 +1784,10 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
         is_excluded  = segments_metadata.get(mk, {}).get("exclude", False)
         note_txt     = segments_metadata.get(mk, {}).get("note", "")
         if is_removed:  decision = "Removed"
-        elif idx in (out_set or set()): decision = "Kept"
+        # Flagged by the screen and kept by the analyst. Tested against the
+        # kept set: out_set holds only REMOVED trials, so testing it here
+        # could never be true and kept trials read "Not flagged".
+        elif idx in (kept_set or set()): decision = "Kept"
         else:           decision = "Not flagged"
         if is_excluded: decision = "Excluded"
 
@@ -1766,27 +1841,55 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
         # can be tested without running an analysis. Latency_Source records
         # which branch fired, so no reported latency's definition has to be
         # inferred from the settings that produced it.
-        _onset_marked = (mk in segments_metadata
-                         and "onset_idx" in segments_metadata[mk])
-        _cons_lat = agreement.consensus_ms if agreement is not None else None
-        # Same rule the single-detector values are held to above: at or before
-        # the stimulus is a placeholder, not an onset.
-        if _cons_lat is not None and _cons_lat <= 0:
-            _cons_lat = None
-
-        # The auto row is the untouched automatic result, so a manual marker
+        # The reported (manual-row) latency was settled before the offset and
+        # AUC, which are measured from it. The auto row is the untouched automatic result, so a manual marker
         # never reaches it; the consensus does, being itself automatic.
         _auto_lat_val, _auto_lat_src = resolve_reported_latency(
             auto_lat, _cons_lat, False)
-        _man_lat_val, _man_lat_src = resolve_reported_latency(
-            man_lat, _cons_lat, _onset_marked)
 
-        auto_row  [_C_PTP] = round(auto_ptp, 2)
+        # Peak-to-peak at FULL precision in the rows: the EMG compensation,
+        # normalisation, detrending and summaries are computed from these rows,
+        # and rounding here (it was two decimals, 10 uV) fed into all of them --
+        # quantile regression especially, where rounding creates ties. Rounded
+        # only for the file, in pipeline_write_outputs (_for_file).
+        auto_row  [_C_PTP] = float(auto_ptp)
         auto_row  [_C_LAT] = (round(_auto_lat_val, 2)
                               if _auto_lat_val is not None else "Not Detected")
-        manual_row[_C_PTP] = round(man_ptp, 2)
+        manual_row[_C_PTP] = float(man_ptp)
         manual_row[_C_LAT] = (round(_man_lat_val, 2)
                               if _man_lat_val is not None else "Not Detected")
+
+        # ── the markers this trial was measured with (optional report) ──
+        # Recorded after the reported latency is resolved, so the onset is
+        # the latency the trials file carries. In the Data Inspector's sample positions (its segment starts
+        # prestim_ms before the stimulus), so a review can show exactly what
+        # these results used rather than reconstructing them: the trials file
+        # does not record where the peaks or the AUC window fell. A report
+        # only; nothing measured above depends on it.
+        if markers_out is not None:
+            def _ms2i(v):
+                return None if v is None else int(round(_insp_sb + v * fs / 1000.0))
+            _mm = segments_metadata.get(mk, {})
+            if "ptp_max_idx" in _mm and "ptp_min_idx" in _mm:
+                _pmax, _pmin = int(_mm["ptp_max_idx"]), int(_mm["ptp_min_idx"])
+            else:
+                _w = seg[ptp_start_idx:ptp_end_idx]
+                _pmax = _pmin = None
+                if len(_w):
+                    _pmax = int(ptp_start_idx + int(np.argmax(_w)) + _offset)
+                    _pmin = int(ptp_start_idx + int(np.argmin(_w)) + _offset)
+            markers_out[mk] = {
+                "onset_idx": _ms2i(_man_lat_val),
+                "onset_source": _man_lat_src,
+                "mep_offset_idx": _ms2i(mep_offset_ms),
+                "mep_offset_source": mep_offset_src,
+                "silent_start_idx": _ms2i(sp_mep_offset_ms),
+                "silent_end_idx": _ms2i(sp_emg_return_ms),
+                "ptp_max_idx": _pmax, "ptp_min_idx": _pmin,
+                "auc_start_idx": None if _auc_win is None else int(_auc_win[0] + _offset),
+                "auc_end_idx": None if _auc_win is None else int(_auc_win[1] + _offset),
+            }
+
 
         # RMS over the PTP window. Identical for the auto and manual rows by
         # design: the manual override moves two peak markers, which is not a
@@ -1841,8 +1944,8 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
         auto_rows.append(auto_row)
         manual_rows.append(manual_row)
 
-        if man_lat is not None:
-            latencies.append(man_lat)
+        if _man_lat_val is not None:
+            latencies.append(_man_lat_val)
 
     ptp_z_full = (zscore(ptps) if len(ptps) > 1 else np.zeros_like(ptps))
     # Addressed by name, not by literal index. The literal 19 used here wrote the
@@ -1895,6 +1998,13 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
                     float(preptp_all.mean()), float(preptp_all.std(ddof=1)),
                     mean_lat, std_lat, mean_sil, std_sil, mean_auc_a, std_auc_a]
 
+    if _offsets_set_aside:
+        log_callback(
+            f"\u2139\ufe0f '{stim_type}': on {len(_offsets_set_aside)} trial(s) a stored MEP "
+            f"offset was replaced by the silent-period start, which is the offset "
+            f"wherever a silent period is found: "
+            + "; ".join(f"trial {t} {a} \u2192 {b} ms" for t, a, b in _offsets_set_aside[:8])
+            + (" \u2026" if len(_offsets_set_aside) > 8 else ""))
     return auto_rows, manual_rows, header_vals, with_out_row, ptps
 
 
@@ -2071,10 +2181,10 @@ LAT_COLS = [
     # Trial status
     "Outlier_Decision",
     # Normalisation (blank if not configured)
-    "Reference_Type",     # which condition was the denominator
-    "Reference_Mean(mV)", # mean amplitude of reference (plateau-detected if applicable)
-    "Reference_N",        # trials contributing to reference mean
-    "Normalised_PTP",     # PTP / Reference_Mean  (raw ratio)
+    "Reference_Type",     # method and reference, e.g. "mean of Baseline (+)"
+    "Reference_Value(mV)", # reference amplitude: its mean, median or plateau mean
+    "Reference_N",        # trials contributing to the reference value
+    "Normalised_PTP",     # PTP / Reference_Value  (raw ratio)
     "Normalised_PTP_per_PreStimRMS", # Normalised_PTP / PreStimRMS (blank until normalised)
     # EMG excitability compensation (Carson 2026, quantile regression).
     # Blank for trials excluded from the sample (Removed / Excluded).
@@ -2163,11 +2273,11 @@ _C_AG_IQR  = LAT_COLS.index("Onset_IQR(ms)")
 _C_AG_N    = LAT_COLS.index("Onset_Methods_N")
 _C_LAT_SRC = LAT_COLS.index("Latency_Source")
 
-#: The four values Latency_Source can take, in precedence order.
-LATENCY_SOURCES = ("manual", "consensus", "detector", "none")
+#: The values Latency_Source can take, in precedence order.
+LATENCY_SOURCES = ("manual", "reviewed", "consensus", "consensus_fallback", "detector", "none")
 
 
-def resolve_reported_latency(single_lat, consensus_lat, manual_marked):
+def resolve_reported_latency(single_lat, consensus_lat, manual_marked, dragged=True):
     """Return ``(latency_ms, source)`` for one trial.
 
     Precedence: a marker the analyst placed, then the consensus across
@@ -2193,9 +2303,20 @@ def resolve_reported_latency(single_lat, consensus_lat, manual_marked):
     function trusts what it is handed.
     """
     if manual_marked and single_lat is not None:
-        return single_lat, "manual"
+        # A stored onset outranks the automatic values either way: the analyst
+        # looked at the trace. But "manual" says the marker was PLACED by
+        # hand, and most stored onsets were not: the Data Inspector stores
+        # its automatic onset for every trial it shows. *dragged* says which
+        # (inspector.marker_is_manual), so the column reports "reviewed" for
+        # an automatic onset that was viewed and kept. Sessions saved before
+        # the Inspector recorded drags cannot say, and read as "reviewed".
+        return single_lat, ("manual" if dragged else "reviewed")
     if consensus_lat is not None:
-        return consensus_lat, "consensus"
+        # "consensus_fallback" when the selected detector found no onset and
+        # the consensus is what rescued the trial: the automated approach
+        # differed for that trial, and the file says so trial by trial.
+        return consensus_lat, ("consensus" if single_lat is not None
+                               else "consensus_fallback")
     if single_lat is not None:
         return single_lat, "detector"
     return None, "none"
@@ -2269,7 +2390,7 @@ def pipeline_write_outputs(latency_manual, results_out, bids_prefix,
         "Mean_PTP_per_PreStimRMS", "SD_PTP_per_PreStimRMS",
         # Normalisation
         "Mean_Normalised_PTP", "SD_Normalised_PTP",
-        "Reference_Type", "Reference_Mean(mV)", "Reference_N",
+        "Reference_Type", "Reference_Value(mV)", "Reference_N",
         "Mean_Normalised_PTP_per_PreStimRMS", "SD_Normalised_PTP_per_PreStimRMS",
         # Detrended
         "Mean_PTP_Detrended_WithinCond(mV)", "SD_PTP_Detrended_WithinCond(mV)",
@@ -2304,6 +2425,18 @@ def pipeline_write_outputs(latency_manual, results_out, bids_prefix,
         return result_path(results_out, f"{bids_prefix}_{name}")
 
     # ── Trial-level files ─────────────────────────────────────────────────────
+    def _for_file(df):
+        """The trials table as written: peak-to-peak to the nearest microvolt.
+
+        A copy: the table itself stays at full precision for anything computed
+        from it, so only what is displayed is rounded, never what is measured.
+        """
+        if df is None or not len(df) or "PTP(mV)" not in df.columns:
+            return df
+        out = df.copy()
+        out["PTP(mV)"] = pd.to_numeric(out["PTP(mV)"], errors="coerce").round(3)
+        return out
+
     def _tag_channel(df):
         """Name the channel every row came from.
 
@@ -2326,7 +2459,7 @@ def pipeline_write_outputs(latency_manual, results_out, bids_prefix,
         # trials.csv deliberately carries EVERY trial; Outlier_Decision is the
         # filter column so the analyst keeps control of trial-level modelling.
         # (_trials_with_outliers.csv was retired for this reason.)
-        _tag_channel(df_all).to_csv(_p("trials.csv"), index=False)
+        _tag_channel(_for_file(df_all)).to_csv(_p("trials.csv"), index=False)
 
         # ── Column-narrowed COPY ─────────────────────────────────────────
         # On a copy, at write time, after the full file is already on disk.
@@ -2343,7 +2476,7 @@ def pipeline_write_outputs(latency_manual, results_out, bids_prefix,
                 _log(f"   ↳ '{_cg.GROUP_LABELS.get(_req, _req)}' added: "
                      f"'{_cg.GROUP_LABELS.get(_dep, _dep)}' needs it — {_why}")
             _cols = _cg.select(list(df_all.columns), _keys)
-            df_all[_cols].to_csv(_p("trials_selected.csv"), index=False)
+            _for_file(df_all)[_cols].to_csv(_p("trials_selected.csv"), index=False)
             _selected_written = sorted(_keys)
             _log(f"   ↳ Selected-column copy: {len(_cols)} of "
                  f"{len(df_all.columns)} columns → "
@@ -2476,7 +2609,7 @@ def pipeline_write_outputs(latency_manual, results_out, bids_prefix,
                     _mn(_col(clean,"PTP_per_PreStimRMS")), _sd(_col(clean,"PTP_per_PreStimRMS")),
                     _mn(_col(clean,"Normalised_PTP")),   _sd(_col(clean,"Normalised_PTP")),
                     _str_col(clean,"Reference_Type"),
-                    _mn(_col(clean,"Reference_Mean(mV)")),
+                    _mn(_col(clean,"Reference_Value(mV)")),
                     _mn(_col(clean,"Reference_N")),
                     _mn(_col(clean,"Normalised_PTP_per_PreStimRMS")),
                     _sd(_col(clean,"Normalised_PTP_per_PreStimRMS")),
@@ -2521,6 +2654,65 @@ def pipeline_write_outputs(latency_manual, results_out, bids_prefix,
     return _selected_written
 
 
+def clean_trace_stats(trace_stats, stats_per_type, excluded_sets,
+                      log_callback=print):
+    """The traces the figures folder draws: the trials the results keep.
+
+    Each entry of ``trace_stats`` is rebuilt from its type's ``segs_all``
+    less the trials removed in outlier review (``outlier_set``) and those
+    excluded in the Data Inspector (``excluded_sets``), with the mean trace
+    and its PTP taken over that same set. Stage 5's entries cannot be used as
+    they are: they predate the Inspector, and their mean was taken before
+    review removed anything, so a removed outlier still shaped the bold line
+    and its legend. A type with no trial left is left off, and said so.
+    """
+    out = []
+    for entry in trace_stats:
+        stim_type, segs, _emg, _mean, _ptp, t_axis = entry
+        info = stats_per_type.get(stim_type)
+        if info is None:
+            out.append(entry)
+            continue
+        segs_all = np.asarray(info["segs_all"])
+        drop = set(int(i) for i in (info.get("outlier_set") or ()))
+        drop |= set(int(i) for i in (excluded_sets or {}).get(stim_type, ()))
+        keep = [i for i in range(len(segs_all)) if i not in drop]
+        if not keep:
+            log_callback(f"⚠️  No trials of '{stim_type}' are left after "
+                         f"removals and exclusions, so it is left off the "
+                         f"figures in figures/ (figures_with_outliers/ has "
+                         f"every trial).")
+            continue
+        kept = segs_all[keep]
+        mean_tr = kept.mean(axis=0)
+        out.append((stim_type, segs, kept, mean_tr,
+                    float(_np_ptp(mean_tr)), t_axis))
+    return out
+
+
+def clear_stale_figures(figures_out, figures_all, bids_prefix):
+    """Remove one recording's trace figures left by an earlier run.
+
+    Only files named for this recording's prefix: the folders are shared by
+    every recording in the session. The folders and the prefix are escaped
+    because the long-path prefix contains a "?", which glob would otherwise
+    read as a wildcard. ``prefix_*traces.png`` matches the combined figure
+    (``prefix_traces.png``) and the per-type ones, and not a longer prefix
+    such as run-10 for run-1, since the prefix must be followed by "_".
+    """
+    removed = 0
+    _p = glob.escape(bids_prefix)
+    for folder, pattern in ((figures_out, f"{_p}_*traces.png"),
+                            (figures_all, f"{_p}_*traces_all.png")):
+        for _old in glob.glob(os.path.join(glob.escape(folder), pattern)):
+            try:
+                os.remove(_old)
+                removed += 1
+            except Exception:
+                pass
+    return removed
+
+
 def pipeline_generate_plots(trace_stats, segments_metadata,
                              color_map, custom_labels,
                              figures_out, figures_all, bids_prefix, name, unit,
@@ -2552,7 +2744,7 @@ def pipeline_generate_plots(trace_stats, segments_metadata,
         for s in emg_segments:
             ax.plot(t_axis, s, color=color, alpha=0.2, linewidth=0.5)
         ax.plot(t_axis, mean_trace, color=color, linewidth=3,
-                label=f"{label_name} Mean PTP: {mean_ptp:.2f}")
+                label=f"{label_name} PTP of mean trace: {mean_ptp:.2f}")
     ax.axvline(0, color="black", linestyle="--")
     ax.set_title(f"{name} – EMG Responses")
     ax.set_xlabel("Latency (ms)")
@@ -2572,7 +2764,7 @@ def pipeline_generate_plots(trace_stats, segments_metadata,
             for s in emg_segments:
                 ax_i.plot(t_axis, s, color=color, alpha=0.2, linewidth=0.5)
             ax_i.plot(t_axis, mean_trace, color=color, linewidth=3,
-                      label=f"{label_name} Mean PTP: {mean_ptp:.2f}")
+                      label=f"{label_name} PTP of mean trace: {mean_ptp:.2f}")
             ax_i.axvline(0, color="black", linestyle="--")
             ax_i.set_title(f"{name} – {label_name} Responses")
             ax_i.set_xlabel("Latency (ms)")
@@ -2610,7 +2802,7 @@ AVERAGED_COLS = [
     "PreStimRMS", "PreStimPTP",
     "PTP_per_PreStimRMS",
     # Normalisation (Stage 1a reference_map; blank if not configured)
-    "Reference_Type", "Reference_Mean(mV)", "Reference_N",
+    "Reference_Type", "Reference_Value(mV)", "Reference_N",
     "Normalised_PTP", "Normalised_PTP_per_PreStimRMS",
     "Manual_Note",
 ]
@@ -2770,7 +2962,9 @@ def pipeline_quantify_averaged(means, segments_metadata, fs, cfg,
 
         # ── AUC ──────────────────────────────────────────────────────────
         auc_val = None
-        if "auc_start_idx" in meta and "auc_end_idx" in meta:
+        if not getattr(cfg, "enable_auc", True):
+            pass                         # "Compute AUC" unticked on tab 1c
+        elif "auc_start_idx" in meta and "auc_end_idx" in meta:
             a0, a1 = _clamp(meta["auc_start_idx"]), _clamp(meta["auc_end_idx"])
             if a1 > a0:
                 auc_val = float(_np_trapz(np.abs(seg[a0:a1]), dx=1 / fs))
@@ -2811,7 +3005,7 @@ def pipeline_quantify_averaged(means, segments_metadata, fs, cfg,
             "PTP_per_PreStimRMS": round(ptp_per_rms, 4)
                                   if ptp_per_rms is not None else None,
             "Reference_Type": "",
-            "Reference_Mean(mV)": None,
+            "Reference_Value(mV)": None,
             "Reference_N": None,
             "Normalised_PTP": None,
             "Normalised_PTP_per_PreStimRMS": None,
@@ -2874,8 +3068,11 @@ def pipeline_normalise_averaged(rows, cfg, log_callback=print):
                          f"for '{st}' has no usable mean — left blank.")
             continue
         _norm = ptp_f / ref_ptp
-        r["Reference_Type"]     = f"{ref}_averaged"
-        r["Reference_Mean(mV)"] = round(ref_ptp, 4)
+        # Method first, as on the per-trial path: a key such as "+" leading
+        # the cell is read by Excel as a formula.
+        r["Reference_Type"]      = format_reference_type(
+            "averaged", ref, (cfg.custom_labels or {}).get(ref, ""))
+        r["Reference_Value(mV)"] = round(ref_ptp, 4)
         r["Reference_N"]        = n_by_type.get(ref)
         r["Normalised_PTP"]     = round(_norm, 4)
         try:
@@ -3152,6 +3349,7 @@ def run_pipeline(input_path,
                  delay_source_map=None,
                  review_outliers_cb=None,
                  show_inspector_cb=None,
+                 markers_out=None,
                  gui_enable_inspector=False,
                  channel_idx=0,
                  event_sources=None, channel_names=None, event_rows=None,
@@ -3217,6 +3415,7 @@ def run_pipeline(input_path,
                  limb="", measure="",
                  reference_map=None, mmax_file="",
                  plateau_tolerance=0.10,
+                 reference_method_map=None,
                  extra_channel_indices=None, wide_window_s=3.0,
                  derivatives_root=None,
                  csp_types=None,
@@ -3225,6 +3424,7 @@ def run_pipeline(input_path,
                  csp_n_boot=1000, csp_search_end_ms=400.0,
                  csp_max_mep_offset_ms=100.0,
                  average_mode=False,
+                 enable_auc=True,
                  column_selection=None,
                  # The NIBS-BIDS description of this recording, resolved from
                  # the BIDS-ify worklist before the run starts (see
@@ -3278,6 +3478,7 @@ def run_pipeline(input_path,
         reference_map=reference_map or {},
         mmax_file=mmax_file or "",
         plateau_tolerance=plateau_tolerance,
+        reference_method_map=dict(reference_method_map or {}),
         extra_channel_indices=extra_channel_indices or [],
         wide_window_s=wide_window_s,
         limb=limb or "",
@@ -3293,6 +3494,7 @@ def run_pipeline(input_path,
         csp_search_end_ms=csp_search_end_ms,
         csp_max_mep_offset_ms=csp_max_mep_offset_ms,
         average_mode=average_mode,
+        enable_auc=bool(enable_auc),
         # NOT `or None`: an empty list is a real selection (protected columns
         # only) and must stay distinguishable from None, which means no
         # narrowed file at all.
@@ -3395,6 +3597,12 @@ def run_pipeline(input_path,
     for _d in (stim_out, results_out, figures_out, stim_out_all, figures_all):
         os.makedirs(_d, exist_ok=True)
 
+    # Clear this run's trace figures from an earlier run, once, before any are
+    # written. It used to run in Stage 9 of every file: after Stage 4 had
+    # written the with-outlier figures, so it deleted them, and matching every
+    # figure in the session folder, so it deleted other recordings' too.
+    clear_stale_figures(figures_out, figures_all, _bids_prefix)
+
     # ── File list ─────────────────────────────────────────────────────────────
     if os.path.isdir(input_path):
         txt_files = [f for f in glob.glob(os.path.join(input_path, "*.txt"))
@@ -3425,8 +3633,12 @@ def run_pipeline(input_path,
     latency_auto, latency_manual = [], []
     _averaged_rows = []          # averaged-mode: one row per (file, condition)
     _segments_bundle = []        # add-on bundle: per (file, stim_type) waveforms
-    ptp_data, rms_data, preptp_data, full_ptp_data = {}, {}, {}, {}
-    rejected_outlier_log = []
+    ptp_data, rms_data, preptp_data = {}, {}, {}
+    # {(file, group key, segment number): full post-stimulus PTP}
+    full_ptp_by_trial = {}
+    # The analyst's outlier decisions, per stimulus type, returned with the
+    # outcome so the caller can save them with the session.
+    _outlier_decisions_out = {}
     rng = default_rng(42)
 
     # Files that raised part way through. Each is logged where it fails, but
@@ -3530,7 +3742,7 @@ def run_pipeline(input_path,
                 for s in emg_all:
                     ax_all.plot(time_axis, s, color=col, alpha=0.2, linewidth=0.5)
                 ax_all.plot(time_axis, mean_all, color=col, linewidth=3,
-                            label=f"{lbl} Mean PTP: {_np_ptp(mean_all):.2f}")
+                            label=f"{lbl} PTP of mean trace: {_np_ptp(mean_all):.2f}")
                 ax_all.axvline(0, color="black", linestyle="--")
                 ax_all.set_title(f"{name} – {lbl} (All Traces)")
                 ax_all.set_xlabel("Latency (ms)")
@@ -3558,18 +3770,27 @@ def run_pipeline(input_path,
                 ptps, rms_vals, preptp, rms_z, ptp_z, out_idx = pipeline_detect_outliers(
                     emg_segs, pre_segs, _p0, _p1, cfg)
 
-                rejected, log_entries = pipeline_review_outliers(
+                rejected, _log_entries = pipeline_review_outliers(
                     stim_type, name, emg_segs, pre_segs,
                     out_idx, ptps, rms_vals, rms_z, ptp_z,
                     cfg, fs, pre_ms, post_ms, unit,
-                    review_outliers_cb, log_callback)
-                rejected_outlier_log.extend(log_entries)
+                    review_outliers_cb, log_callback,
+                    stim_times=stim_ts)
 
                 outlier_set = set(rejected)
+                # Review happens only when it is on and something was flagged
+                # (pipeline_review_outliers); otherwise nothing was decided.
+                _reviewed = bool(cfg.enable_outlier_review and len(out_idx))
+                kept_set = (set(int(i) for i in out_idx) - outlier_set
+                            if _reviewed else set())
+                if _reviewed:
+                    _outlier_decisions_out[stim_type] = _OD.entries(
+                        out_idx, rejected, stim_ts)
                 stats_per_type[stim_type] = dict(
                     segs=emg_segs, ptps=ptps, rms_vals=rms_vals, preptp=preptp,
                     segs_all=emg_segs.copy(), prestim_all=pre_segs.copy(),
-                    outlier_set=outlier_set, stim_times_s=stim_ts.copy())
+                    outlier_set=outlier_set, kept_set=kept_set,
+                    stim_times_s=stim_ts.copy())
 
                 if rejected:
                     keep = np.ones(len(emg_segs), dtype=bool)
@@ -3646,8 +3867,16 @@ def run_pipeline(input_path,
                 # Full-range PTP (entire post-stim window, not just analysis window).
                 # Used for reference conditions like M-wave that occur before
                 # the PTP analysis window (10-50ms) and would otherwise give ~0.
-                _full_ptps = _np_ptp(emg_segs[:, samples_before:], axis=1)
-                full_ptp_data.setdefault(stim_type, []).extend(_full_ptps.tolist())
+                # Kept per trial, keyed as the trial rows are (file, group,
+                # segment number), so Stage 9b can leave out the trials the
+                # rows mark Removed or Excluded. A list built from the
+                # screened segments could not: it had already lost the
+                # alignment with the rows, and never knew about exclusions
+                # made in the Data Inspector, which come later.
+                _sb_all_full = stats_per_type[stim_type]["segs_all"]
+                _full_ptps = _np_ptp(_sb_all_full[:, samples_before:], axis=1)
+                for _fi, _fv in enumerate(_full_ptps.tolist()):
+                    full_ptp_by_trial[(name, stim_type, _fi + 1)] = _fv
 
             # ── Stage 5c: Anchored onset pre-pass (single source of truth) ────
             # One automatic onset pass per stim type, computed from
@@ -3854,7 +4083,9 @@ def run_pipeline(input_path,
                     fs, cfg, custom_labels or {}, name,
                     auto_onsets_by_type.get(stim_type, {}),
                     log_callback=log_callback,
-                    agreement_out=_agreement_by_trial)
+                    agreement_out=_agreement_by_trial,
+                    kept_set=info.get("kept_set"),
+                    markers_out=markers_out)
 
                 latency_auto.extend(auto_r)
                 latency_manual.extend(man_r)
@@ -3931,21 +4162,17 @@ def run_pipeline(input_path,
                 latency_auto, latency_manual)
 
             # ── Stage 9: Plots ────────────────────────────────────────────────
-            # Clean up stale figures from previous runs with old prefix names.
-            # The folders are escaped because the long-path prefix contains a
-            # "?", which glob would otherwise read as a wildcard.
-            for _old_fig in glob.glob(os.path.join(glob.escape(figures_out), "*_traces.png")):
-                try:
-                    os.remove(_old_fig)
-                except Exception:
-                    pass
-            for _old_fig in glob.glob(os.path.join(glob.escape(figures_all), "*_traces_all.png")):
-                try:
-                    os.remove(_old_fig)
-                except Exception:
-                    pass
+            # The figures folder shows the trials the results keep. The
+            # traces gathered in Stage 5 predate the Data Inspector, and their
+            # mean line was taken before review removed anything, so they are
+            # rebuilt here from every trial less the Removed and Excluded
+            # ones. figures_with_outliers (Stage 4) keeps every trial.
+            # Stale figures were cleared before Stage 4, not here: clearing
+            # here deleted the with-outlier figures this run had just written.
             pipeline_generate_plots(
-                trace_stats, segments_metadata,
+                clean_trace_stats(trace_stats, stats_per_type,
+                                  excluded_sets, log_callback=log_callback),
+                segments_metadata,
                 cfg.color_map, cfg.custom_labels,
                 figures_out, figures_all, _bids_prefix, name, unit,
                 enable_individual_plots, cfg)
@@ -4022,22 +4249,40 @@ def run_pipeline(input_path,
     if cfg.reference_map:
         _col_idx  = {c: i for i, c in enumerate(LAT_COLS)}
         _stim_ptps: dict = {}
-        _ri_st  = _col_idx["StimType"]
-        _ri_cnd = _col_idx["Condition"]
-        _ri_ptp = _col_idx["PTP(mV)"]
+        _full_ptps_by_key: dict = {}
+        _ri_st   = _col_idx["StimType"]
+        _ri_cnd  = _col_idx["Condition"]
+        _ri_ptp  = _col_idx["PTP(mV)"]
+        _ri_file = _col_idx["File"]
+        _ri_seg  = _col_idx["Segment"]
+        _ri_dec  = _col_idx["Outlier_Decision"]
 
         # Rows carry StimType and Condition apart; tab 1a's reference_map and
-        # full_ptp_data are keyed by the group (B·haptic). Every lookup below
-        # goes through the one rule that rebuilds it, or a condition-split
-        # recording finds no reference and no instruction for any of its rows.
+        # full_ptp_by_trial are keyed by the group (B·haptic). Every lookup
+        # below goes through the one rule that rebuilds it, or a
+        # condition-split recording finds no reference and no instruction for
+        # any of its rows.
         def _row_key(row):
             return group_key_for(cfg, row[_ri_st], row[_ri_cnd])
 
+        # The reference pool is the trials the results keep. A trial removed
+        # in outlier review or excluded in the Data Inspector is left out of
+        # every summary, and was still setting the reference: with the
+        # plateau rule, a single large excluded trial could set the peak.
         for _row in latency_manual:
+            if _row[_ri_dec] in EXCLUDED_DECISIONS:
+                continue
             _st  = _row_key(_row)
             _ptp = _row[_ri_ptp]
             try:    _stim_ptps.setdefault(_st, []).append(float(_ptp))
             except (TypeError, ValueError): pass
+            try:
+                _fv = full_ptp_by_trial.get(
+                    (_row[_ri_file], _st, int(_row[_ri_seg])))
+            except (TypeError, ValueError):
+                _fv = None
+            if _fv is not None:
+                _full_ptps_by_key.setdefault(_st, []).append(_fv)
         # For each reference condition, prefer window PTP if it has positive
         # values; otherwise fall back to full-range PTP (catches M-wave which
         # occurs before the 10-50ms PTP analysis window).
@@ -4046,27 +4291,24 @@ def run_pipeline(input_path,
                 continue
             _win_vals = [v for v in _stim_ptps.get(_ref_st, [])
                          if v is not None and np.isfinite(v) and v > 0]
-            if not _win_vals and _ref_st in full_ptp_data:
-                _full_vals = [v for v in full_ptp_data[_ref_st]
+            if not _win_vals and _ref_st in _full_ptps_by_key:
+                _full_vals = [v for v in _full_ptps_by_key[_ref_st]
                               if v is not None and np.isfinite(v) and v > 0]
                 if _full_vals:
-                    _stim_ptps[_ref_st] = full_ptp_data[_ref_st]
+                    _stim_ptps[_ref_st] = _full_ptps_by_key[_ref_st]
                     log_callback(f"📐 Reference '{_ref_st}': window PTP was ~0"
                                  f" — using full post-stim range PTP instead")
 
-
-        apply_normalisation(
-            latency_manual, _col_idx, _stim_ptps,
-            cfg.reference_map,
-            plateau_tolerance=cfg.plateau_tolerance,
-            log_callback=log_callback,
-            key_of=_row_key)
-        apply_normalisation(
-            latency_auto, _col_idx, _stim_ptps,
-            cfg.reference_map,
-            plateau_tolerance=cfg.plateau_tolerance,
-            log_callback=lambda _: None,
-            key_of=_row_key)
+        for _rows, _log in ((latency_manual, log_callback),
+                            (latency_auto, lambda _: None)):
+            apply_normalisation(
+                _rows, _col_idx, _stim_ptps,
+                cfg.reference_map,
+                plateau_tolerance=cfg.plateau_tolerance,
+                log_callback=_log,
+                key_of=_row_key,
+                method_map=cfg.reference_method_map,
+                label_map=cfg.custom_labels)
 
     # ── Stage 10: Write outputs ───────────────────────────────────────────────
     _selected_groups = pipeline_write_outputs(
@@ -4119,12 +4361,20 @@ def run_pipeline(input_path,
         combined = os.path.join(figures_out, f"{_bids_prefix}_traces.png")
         if os.path.exists(combined):
             # The shell is handed the ordinary form; it is not a file write.
-            webbrowser.open(display_path(combined))
+            # A convenience only: every output is already on disk here, so a
+            # viewer that cannot open (no browser on a server, or the browser
+            # build, whose worker has no window) must not fail the run.
+            try:
+                webbrowser.open(display_path(combined))
+            except Exception:                   # noqa: BLE001 — never fail a run
+                pass
 
     if progress_callback:
         progress_callback(100)
-    return _report_run_outcome(_failed_files, len(txt_files), log_callback,
-                               ok_message="✅ All results saved.")
+    _outcome = _report_run_outcome(_failed_files, len(txt_files), log_callback,
+                                   ok_message="✅ All results saved.")
+    _outcome["outlier_decisions"] = _outlier_decisions_out
+    return _outcome
 
 
 # ─────────────────────────── End of run_pipeline ─────────────────────────────

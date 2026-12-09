@@ -34,7 +34,14 @@ if _sys.platform == "win32":
 del _sys
 
 import numpy as np
-import tkinter as tk
+
+# Tkinter is optional so the analysis core can be imported where no Tk
+# exists (the browser build under Pyodide, headless servers). The desktop
+# app still gets the thread-safety patches below exactly as before.
+try:
+    import tkinter as tk
+except ImportError:
+    tk = None
 
 # NumPy 1.x → trapz,  NumPy 2.x → trapezoid
 _np_trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz", None)
@@ -80,4 +87,5 @@ def _apply_tk_patches():
     tk.Image.__del__    = _safe_image_del
 
 
-_apply_tk_patches()
+if tk is not None:
+    _apply_tk_patches()

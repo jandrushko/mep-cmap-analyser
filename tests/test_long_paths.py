@@ -137,7 +137,10 @@ def test_archive_moves_past_the_limit(tmp_path):
 def test_wired_in_where_it_must_be():
     pipe = (PKG / "pipeline.py").read_text(encoding="utf-8")
     assert "_deriv_base = long_path(session_output_dir(" in pipe
-    assert pipe.count("glob.glob(os.path.join(glob.escape(") == 2
+    # Stale-figure clearing lives in clear_stale_figures, which escapes both
+    # the folder and the prefix (the long-path prefix contains a "?").
+    assert pipe.count("glob.glob(os.path.join(glob.escape(") == 1
+    assert "_p = glob.escape(bids_prefix)" in pipe
     assert "webbrowser.open(display_path(" in pipe
     assert "path_too_long_hint(e)" in pipe
     addons = (PKG / "addons.py").read_text(encoding="utf-8")

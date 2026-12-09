@@ -152,5 +152,10 @@ def test_compensation_fits_each_condition_separately():
 def test_pipeline_uses_the_group_key_in_both_stages():
     src = (PKG / "pipeline.py").read_text(encoding="utf-8")
     assert src.count('extra_group_cols=("Condition",)') == 2
-    assert src.count("key_of=_row_key") == 2
+    # One apply_normalisation call, looped over the manual and the auto rows,
+    # so the group key cannot be passed to one and forgotten on the other.
+    assert src.count("key_of=_row_key") == 1
+    assert ("for _rows, _log in ((latency_manual, log_callback),\n"
+            "                            (latency_auto, lambda _: None)):"
+            in src.replace("\r\n", "\n"))
     assert "_st  = _row_key(_row)" in src

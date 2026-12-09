@@ -71,9 +71,14 @@ PIPE = (pathlib.Path(__file__).resolve().parents[1] / "mep_cmap" / "pipeline.py"
 def test_pipeline_blanks_offset_duration_and_auc_without_an_onset():
     i = PIPE.index("No onset, no response: an offset is the END of a response")
     block = PIPE[i:i + 900]
-    assert "if man_lat is None and auto_lat is None:" in block
+    # "No onset" is judged on the reported onset, which every measurement uses.
+    assert "if _onset_ms is None:" in block
     assert "mep_offset_ms = mep_duration_ms = None" in block
-    j = PIPE.index("auc_val = None\n        if man_lat is None and auto_lat is None:")
+    # The "Compute AUC" checkbox is checked first; the no-onset rule is the
+    # next branch, and must still measure nothing.
+    a = PIPE.index("auc_val = None\n        if not getattr(cfg, \"enable_auc\", True):")
+    j = PIPE.index("elif _onset_ms is None:", a)
+    assert j - a < 400, "the no-onset AUC rule is no longer next after the checkbox"
     assert "pass" in PIPE[j:j + 500]
 
 
