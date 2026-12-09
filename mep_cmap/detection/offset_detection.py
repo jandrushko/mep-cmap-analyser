@@ -51,7 +51,7 @@ from .envelope_stats import (
 )
 from .tkeo import apply_tkeo
 
-OFFSET_SOURCES = ("manual", "csp_start", "envelope", "none")
+OFFSET_SOURCES = ("manual", "reviewed", "csp_start", "envelope", "none")
 
 MepOffset = namedtuple("MepOffset", "offset_ms source duration_ms")
 
@@ -333,6 +333,7 @@ def resolve_mep_offset(
         csp_start_ms=None,
         csp_enabled=False,
         manual_offset_ms=None,
+        manual_dragged=True,
         **detector_kwargs):
     """
     Apply the offset precedence rule and return offset, source and duration.
@@ -372,7 +373,12 @@ def resolve_mep_offset(
         return MepOffset(offset, source, dur)
 
     if manual_offset_ms is not None:
-        return _finish(round(float(manual_offset_ms), 2), "manual")
+        # A stored offset wins either way, but "manual" says it was dragged.
+        # The Data Inspector stores its automatic offset for every trial it
+        # shows, so one nobody moved is "reviewed" (viewed and kept), as with
+        # Latency_Source. *manual_dragged* is inspector.marker_is_manual.
+        return _finish(round(float(manual_offset_ms), 2),
+                       "manual" if manual_dragged else "reviewed")
 
     if csp_enabled and csp_start_ms is not None:
         return _finish(round(float(csp_start_ms), 2), "csp_start")

@@ -116,3 +116,14 @@ def test_the_release_gate_passes_on_this_repo():
     """
     assert CR.main() == 0, (
         "check_release.py fails; a tag would publish nothing")
+
+
+def test_a_past_series_summary_is_history_and_the_current_one_is_checked():
+    """At 1.5.0 the README's 1.4 point-release paragraph describes the past
+    and must not have to name 1.5.0; a 1.5 paragraph is still checked."""
+    old = "**Point releases in the 1.4 series:** 1.4.1 kept ... 1.4.16 makes ..."
+    live = "**Point releases in the 1.5 series:** 1.5.1 fixes ..."
+    assert CR.is_past_series_summary(old, "1.5.0")
+    assert not CR.is_past_series_summary(old, "1.4.16")
+    assert not CR.is_past_series_summary(live, "1.5.1")
+    assert not CR.is_past_series_summary("1.4.16 was released", "1.5.0")

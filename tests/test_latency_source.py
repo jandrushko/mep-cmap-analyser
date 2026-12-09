@@ -25,6 +25,14 @@ def test_a_manual_marker_beats_the_consensus():
     assert (val, src) == (21.5, "manual")
 
 
+def test_a_stored_onset_nobody_dragged_is_reviewed_not_manual():
+    """The Inspector stores its automatic onset for every trial it shows. Kept
+    above the consensus (the analyst looked), but not claimed as placed by
+    hand: in one study 1087 of 1139 stored onsets had never been moved."""
+    val, src = resolve_reported_latency(21.5, 18.0, True, dragged=False)
+    assert (val, src) == (21.5, "reviewed")
+
+
 def test_the_consensus_beats_a_single_detector():
     """It does not depend on which detector happened to be selected."""
     val, src = resolve_reported_latency(21.5, 18.0, False)
@@ -51,18 +59,25 @@ def test_a_marker_flag_without_a_value_falls_through():
     caller rejected (at or before the stimulus) must not claim the trial.
     """
     val, src = resolve_reported_latency(None, 18.0, True)
-    assert (val, src) == (18.0, "consensus")
+    assert (val, src) == (18.0, "consensus_fallback")
 
 
 def test_consensus_is_used_even_when_the_detector_found_nothing():
-    """Coverage is the reason for the change: 1036 trials against 438."""
+    """Coverage is the reason for the change: 1036 trials against 438.
+
+    Labelled consensus_fallback, not consensus: on these trials the selected
+    detector found nothing and the automated approach differed, and a pooled
+    analysis must be able to tell them apart.
+    """
     val, src = resolve_reported_latency(None, 18.0, False)
-    assert (val, src) == (18.0, "consensus")
+    assert (val, src) == (18.0, "consensus_fallback")
 
 
 @pytest.mark.parametrize("args,expected", [
     ((21.5, 18.0, True),  "manual"),
+    ((21.5, 18.0, True, False), "reviewed"),
     ((21.5, 18.0, False), "consensus"),
+    ((None, 18.0, False), "consensus_fallback"),
     ((21.5, None, False), "detector"),
     ((None, None, False), "none"),
 ])

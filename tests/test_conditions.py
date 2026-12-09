@@ -315,7 +315,9 @@ import pathlib
 PKG = pathlib.Path(__file__).resolve().parent.parent / "mep_cmap"
 PIPE = (PKG / "pipeline.py").read_text(encoding="utf-8")
 APP = (PKG / "app.py").read_text(encoding="utf-8")
-S2 = (PKG / "stage2.py").read_text(encoding="utf-8")
+# Second Level: the window (stage2.py) and its logic, now in the core (group.py).
+S2 = ((PKG / "stage2.py").read_text(encoding="utf-8")
+      + (PKG / "group.py").read_text(encoding="utf-8"))
 PREV = (PKG / "preview.py").read_text(encoding="utf-8")
 
 

@@ -169,7 +169,11 @@ def plan_file(session, chan_list, *, needs_unit=False, path=None,
                     "did not record one; guessing it would change every "
                     "amplitude in the file."]}
 
-    if outlier_review_was_on(session):
+    # A session that RECORDS its outlier decisions (outlier_decisions.py) can be
+    # re-run: they are replayed, and a flagged trial with no recorded decision
+    # stops that file rather than being quietly kept. Only a session analysed
+    # with review on and nothing recorded is still refused.
+    if outlier_review_was_on(session) and not session.get("outlier_decisions"):
         return {"status": SKIP, "resolved": None,
                 "notes": notes + [
                     "outlier review was enabled for this analysis, and which "

@@ -113,7 +113,7 @@ GROUPS = (
     )),
     ("reference", "Reference normalisation", (
         "Reference_Type",
-        "Reference_Mean(mV)",
+        "Reference_Value(mV)",
         "Reference_N",
         "Normalised_PTP",
         "Normalised_PTP_per_PreStimRMS",

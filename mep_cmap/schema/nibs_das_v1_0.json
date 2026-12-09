@@ -61,7 +61,7 @@
       {"name": "mep_lat", "from": "Latency(ms)", "units": "ms",
        "description": "Onset latency of the evoked response. Resolved per trial from a manual marker, the consensus across onset detectors, or the single selected detector, in that order; mep_lat_source says which applied."},
       {"name": "mep_lat_source", "from": "Latency_Source", "units": null,
-       "description": "Which method produced mep_lat on this trial: manual, consensus, detector, or none. Categorical, not a measurement, hence no units. Carried per trial rather than stated once per file because the fallback varies within a file: agreement can fail on one trial and succeed on the next. Without it a collated latency column mixes definitions with no way to separate them, which is the condition that makes a pooled analysis unsound."},
+       "description": "Which method produced mep_lat on this trial: manual (a marker dragged in the Data Inspector), reviewed (the automatic onset, viewed and kept in the Data Inspector), consensus, consensus_fallback (the selected detector found no onset and the consensus across detectors was used), detector, or none. Categorical, not a measurement, hence no units. Carried per trial rather than stated once per file because the fallback varies within a file: agreement can fail on one trial and succeed on the next. Without it a collated latency column mixes definitions with no way to separate them, which is the condition that makes a pooled analysis unsound."},
       {"name": "mep_auc", "from": "AUC(mV*s)", "units": "mV*s",
        "description": "Area under the rectified response."},
       {"name": "mep_dur", "from": "MEP_Duration(ms)", "units": "ms",

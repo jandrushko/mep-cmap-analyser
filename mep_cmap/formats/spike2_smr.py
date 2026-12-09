@@ -20,6 +20,7 @@ extract_stim_times(path, marker_name) behaviour:
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Optional
@@ -128,12 +129,23 @@ def analysis_channels_from_config(cfg, available):
 
 
 # ---------------------------------------------------------------------------
-# Segment + rawio cache (LRU-1)
+# Lazy file cache (LRU-1)
 # ---------------------------------------------------------------------------
+#
+# The file is opened LAZILY: Neo reads its layout (channels, blocks, event
+# channels) and hands back proxies, and only the data actually asked for is
+# loaded, through _loaded(). It used to be read with lazy=False -- every
+# channel of every block converted to full precision -- three or four times per
+# analysis (channel names, the EMG, the stimuli, the epoch bounds), although
+# the analysis uses one analogue channel and one event channel. On a 260 MB
+# recording that peaked at about 2 GB, which a browser tab cannot hold.
+#
+# Loading a proxy is exactly what lazy=False does for every object internally,
+# so the values are identical; only what is never used is no longer read.
 
 _cache_lock   = threading.Lock()
-_cached_path:  list = [None]
-_cached_seg:   list = [None]
+_cached_key:   list = [None]
+_cached_segs:  list = [None]
 _cached_names: list = [None]
 
 
@@ -141,74 +153,61 @@ def _b2s(x):
     return x.decode("latin-1", errors="replace") if isinstance(x, (bytes, bytearray)) else str(x)
 
 
-def _load(file_path: str):
-    """Load SMR via Neo, cache result. Returns (seg, analogue_names)."""
-    with _cache_lock:
-        if _cached_path[0] == file_path and _cached_seg[0] is not None:
-            return _cached_seg[0], _cached_names[0]
+def _loaded(obj):
+    """The data of a lazily read Neo object, or the object if already loaded."""
+    load = getattr(obj, "load", None)
+    return load() if callable(load) else obj
 
-    _require_neo()
-    import neo
-    import warnings
 
-    try:
-        reader = neo.io.Spike2IO(filename=file_path, try_signal_grouping=False)
-    except TypeError:
-        reader = neo.io.Spike2IO(filename=file_path)
+def _seg_bounds(sg):
+    """(t_start, t_stop) of a segment exactly as a FULLY LOADED one reports it.
 
-    # Use rawio header for analogue names (more reliable than seg.analogsignals[i].name)
-    analogue_names = None
-    try:
-        rawio = reader.rawio
-        rawio.parse_header()
-        analogue_names = [_b2s(m["name"]) for m in rawio.header["signal_channels"]]
-    except Exception:
-        try:
-            from neo.rawio import Spike2RawIO
-            rawio2 = Spike2RawIO(filename=file_path)
-            rawio2.parse_header()
-            analogue_names = [_b2s(m["name"]) for m in rawio2.header["signal_channels"]]
-        except Exception:
-            analogue_names = None
+    Neo's Segment.t_start/t_stop take event and epoch channels into account
+    differently when they are proxies: a loaded channel contributes its first
+    and last event times, a proxy contributes its segment's nominal bounds. On a
+    multi-block file those bounds place each block on the timeline, so the
+    loaded rule is reproduced here, loading only the (small) event channels.
+    """
+    starts = [x.t_start for x in sg.analogsignals + sg.spiketrains + sg.irregularlysampledsignals]
+    stops = [x.t_stop for x in sg.analogsignals + sg.spiketrains + sg.irregularlysampledsignals]
+    for e in sg.epochs + sg.events:
+        ev = _loaded(e)
+        if len(ev) > 0:
+            starts.append(ev.times[0])
+            stops.append(ev.times[-1])
+    return (min(starts) if starts else None, max(stops) if stops else None)
 
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message=".*can not be converted to a quantity.*")
-        warnings.filterwarnings("ignore", message=".*UnitWarning.*")
-        block = reader.read_block(lazy=False)
-    if not block.segments:
-        raise ValueError(f"No segments found in {file_path}")
-    seg = block.segments[0]
 
-    if not analogue_names:
-        analogue_names = [sig.name for sig in seg.analogsignals] or ["Channel 1"]
-
-    with _cache_lock:
-        _cached_path[0]  = file_path
-        _cached_seg[0]   = seg
-        _cached_names[0] = analogue_names
-
-    return seg, analogue_names
+def _file_key(file_path: str):
+    """Identity of the file on disk, so an edited or replaced file is re-read."""
+    st = os.stat(file_path)
+    return (os.path.abspath(file_path), st.st_size, st.st_mtime_ns)
 
 
 def _load_all(file_path: str):
-    """Every segment in the file, and the analogue channel names.
+    """Every segment in the file (lazily), and the analogue channel names.
 
     Spike2 records in SAMPLING BLOCKS. A file paused and restarted between
     trials -- a common way to run a session -- arrives as one segment per
     block, each with its own start time, its own samples and its own events.
 
-    :func:`_load` returns block 0 and nothing else, which is right for the
-    questions it is asked (what channels exist, what are they called) and
-    catastrophic for the two that matter: on a ten-block recording it read
-    twelve per cent of the data and one stimulus of ten, silently, with the
-    analysis reporting a clean result for the fraction it had seen.
+    Reading block 0 alone was right for the questions "what channels exist,
+    what are they called" and catastrophic for the two that matter: on a
+    ten-block recording it read twelve per cent of the data and one stimulus
+    of ten, silently, with the analysis reporting a clean result for the
+    fraction it had seen.
 
-    Returned in file order, which is time order.
+    Returned in file order, which is time order. Signals and events are Neo
+    proxies: pass them through _loaded() before reading samples or times.
     """
-    _require_neo()
-    import warnings
+    key = _file_key(file_path)
+    with _cache_lock:
+        if _cached_key[0] == key and _cached_segs[0] is not None:
+            return _cached_segs[0], _cached_names[0]
 
+    _require_neo()
     import neo
+    import warnings
 
     try:
         reader = neo.io.Spike2IO(filename=file_path, try_signal_grouping=False)
@@ -218,12 +217,38 @@ def _load_all(file_path: str):
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=".*can not be converted.*")
         warnings.filterwarnings("ignore", message=".*UnitWarning.*")
-        block = reader.read_block(lazy=False)
+        block = reader.read_block(lazy=True)
     if not block.segments:
         raise ValueError(f"No segments found in {file_path}")
 
-    _seg0, names = _load(file_path)
-    return list(block.segments), names
+    # Names from the rawio header: more reliable than the signals' own names.
+    analogue_names = None
+    try:
+        analogue_names = [_b2s(m["name"]) for m in reader.rawio.header["signal_channels"]]
+    except Exception:
+        try:
+            from neo.rawio import Spike2RawIO
+            rawio2 = Spike2RawIO(filename=file_path)
+            rawio2.parse_header()
+            analogue_names = [_b2s(m["name"]) for m in rawio2.header["signal_channels"]]
+        except Exception:
+            analogue_names = None
+    if not analogue_names:
+        analogue_names = ([sig.name for sig in block.segments[0].analogsignals]
+                          or ["Channel 1"])
+
+    segments = list(block.segments)
+    with _cache_lock:
+        _cached_key[0]   = key
+        _cached_segs[0]  = segments
+        _cached_names[0] = analogue_names
+    return segments, analogue_names
+
+
+def _load(file_path: str):
+    """Block 0 (lazily) and the analogue channel names."""
+    segments, names = _load_all(file_path)
+    return segments[0], names
 
 
 def segment_count(file_path: str) -> int:
@@ -236,8 +261,8 @@ def segment_count(file_path: str) -> int:
 
 def clear_cache():
     with _cache_lock:
-        _cached_path[0]  = None
-        _cached_seg[0]   = None
+        _cached_key[0]   = None
+        _cached_segs[0]  = None
         _cached_names[0] = None
 
 
@@ -338,7 +363,7 @@ def get_event_codes_for_channel(file_path: str, channel_name: str) -> list:
     )
     if target is None:
         return []
-    codes = _get_event_codes(target)
+    codes = _get_event_codes(_loaded(target))
     return sorted(set(codes))
 
 
@@ -461,15 +486,15 @@ def extract_emg_waveform_and_fs(file_path: str, channel_idx: int = 0) -> tuple:
             pass
 
     if len(usable) == 1:
-        return np.asarray(first).flatten().astype(float), fs, unit
+        return np.asarray(_loaded(first)).flatten().astype(float), fs, unit
 
-    t0 = float(usable[0].t_start.rescale("s").magnitude)
+    t0 = float(_seg_bounds(usable[0])[0].rescale("s").magnitude)
     pieces = []
     for sg in usable:
         sig = _pick_signal(sg, analogue_names, file_path, channel_idx)
         start = int(round(
-            (float(sg.t_start.rescale("s").magnitude) - t0) * fs))
-        pieces.append((start, np.asarray(sig).flatten().astype(float)))
+            (float(_seg_bounds(sg)[0].rescale("s").magnitude) - t0) * fs))
+        pieces.append((start, np.asarray(_loaded(sig)).flatten().astype(float)))
 
     total = max(start + len(a) for start, a in pieces)
     out = np.zeros(total, dtype=float)
@@ -498,7 +523,7 @@ def extract_stim_times(file_path: str, marker_name: str = "A",
     # stimulus at the same place.
     t0 = (float(seg.analogsignals[0].t_start.rescale("s").magnitude)
           if seg.analogsignals
-          else float(seg.t_start.rescale("s").magnitude))
+          else float(_seg_bounds(seg)[0].rescale("s").magnitude))
 
     # An explicit stim_channel (e.g. picked in BIDS-ify "Scan file") wins; else
     # fall back to the saved sidecar config, else treat marker_name as the channel.
@@ -532,6 +557,7 @@ def extract_stim_times(file_path: str, marker_name: str = "A",
             _t = next((c for c in _all if c.name == target.name), None)
             if _t is None:
                 continue
+            _t = _loaded(_t)
             codes.extend(_get_event_codes(_t))
             times_abs.extend(list(_t.times.rescale("s").magnitude))
         times_abs = np.asarray(times_abs, dtype=float)
@@ -558,7 +584,7 @@ def extract_stim_times(file_path: str, marker_name: str = "A",
     for i, n in enumerate(analogue_names):
         if n.lower() == sl or sl in n.lower() or _is_trigger(n):
             if i < len(seg.analogsignals):
-                trig_sig = seg.analogsignals[i]
+                trig_sig = _loaded(seg.analogsignals[i])
             break
     if trig_sig is None:
         return {}
@@ -605,13 +631,14 @@ def get_epoch_bounds(file_path: str):
     pres, posts = [], []
     for sg in segments:
         try:
-            a = float(sg.t_start.rescale("s").magnitude)
-            b = float(sg.t_stop.rescale("s").magnitude)
+            _a, _b = _seg_bounds(sg)
+            a = float(_a.rescale("s").magnitude)
+            b = float(_b.rescale("s").magnitude)
         except Exception:
             continue
         for ch in list(sg.events) + list(sg.epochs):
             try:
-                for t in ch.times.rescale("s").magnitude:
+                for t in _loaded(ch).times.rescale("s").magnitude:
                     t = float(t)
                     if a <= t <= b:
                         pres.append((t - a) * 1000.0)
@@ -636,7 +663,7 @@ def list_event_codes(file_path: str) -> dict:
     evt_all = list(seg.events) + list(seg.epochs) + list(seg.spiketrains)
     for ch in evt_all:
         try:
-            codes = _get_event_codes(ch)
+            codes = _get_event_codes(_loaded(ch))
         except Exception:
             codes = []
         cnt = Counter(str(c) for c in codes if str(c) != "")

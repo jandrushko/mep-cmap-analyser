@@ -115,6 +115,111 @@ def compute_mmax(
 
 # ─── Apply normalisation to trial row lists ───────────────────────────────────
 
+# ─── Reference value: mean, median or plateau ─────────────────────────────────
+#
+# How the reference condition is summarised is a choice, made per normalised
+# condition on tab 1a (and per pair on tab 1d). Before it existed every
+# reference was summarised by compute_mmax's plateau rule, which is right for
+# an M-wave recruitment curve and wrong for a TMS test pulse: on a variable MEP
+# baseline it averages only the trials within 10% of the largest one, so the
+# denominator was the top fifth of the baseline rather than the baseline.
+
+#: The choices, in the order the interfaces list them.
+REFERENCE_METHODS = ("mean", "median", "plateau")
+
+#: What the interfaces show for each choice.
+REFERENCE_METHOD_LABELS = {
+    "mean": "Mean",
+    "median": "Median",
+    "plateau": "Plateau mean",
+}
+
+#: Plateau tolerance, in percent, when none is given.
+DEFAULT_PLATEAU_TOLERANCE_PCT = 10.0
+
+
+def default_reference_method(stim_kind) -> str:
+    """The method a new tab 1a row starts on, from its reference's stim type.
+
+    A peripheral-nerve reference is an M-wave, where Mmax is the plateau of a
+    recruitment curve; anything else (a TMS test pulse, a custom type) is a
+    sample of one condition, which is summarised by its mean.
+    """
+    return ("plateau"
+            if str(stim_kind or "").strip().lower().startswith("peripheral")
+            else "mean")
+
+
+def reference_method_spec(spec, fallback_tolerance_pct=None):
+    """One entry of a reference method map, as (method, tolerance_pct).
+
+    ``spec`` is ``{"method": ..., "tolerance": percent}``. A missing entry
+    returns None, so the caller can apply its own rule; an unknown method
+    reads as plateau, the behaviour every saved session was produced with.
+    """
+    if not spec:
+        return None
+    if isinstance(spec, str):
+        spec = {"method": spec}
+    method = str(spec.get("method") or "").strip().lower()
+    if method not in REFERENCE_METHODS:
+        method = "plateau"
+    tol = spec.get("tolerance")
+    try:
+        tol = float(tol)
+    except (TypeError, ValueError):
+        tol = (DEFAULT_PLATEAU_TOLERANCE_PCT if fallback_tolerance_pct is None
+               else float(fallback_tolerance_pct))
+    return method, tol
+
+
+def compute_reference_value(values, method: str = "plateau",
+                            tolerance_pct: float = DEFAULT_PLATEAU_TOLERANCE_PCT
+                            ) -> dict:
+    """Summarise a reference condition's amplitudes.
+
+    Returns ``{"value", "n", "method", "peak"}`` where ``method`` is the tag
+    written to Reference_Type: ``mean``, ``median``, ``plateau_mean`` or
+    ``peak`` (the plateau rule's fallback when only one trial is near the
+    peak). Values that are missing, non-finite or not above zero are dropped
+    first, as they always were.
+
+    A plateau tolerance of 0 is a simple mean, as it was when the global
+    tolerance was 0.
+    """
+    vals = np.asarray([v for v in (values or [])
+                       if v is not None and np.isfinite(v) and v > 0],
+                      dtype=float)
+    if vals.size == 0:
+        return dict(value=np.nan, n=0, method="no_data", peak=np.nan)
+    method = (method or "plateau").strip().lower()
+    peak = float(np.max(vals))
+    if method == "median":
+        return dict(value=float(np.median(vals)), n=int(vals.size),
+                    method="median", peak=peak)
+    if method == "mean" or (method == "plateau" and not tolerance_pct):
+        return dict(value=float(np.mean(vals)), n=int(vals.size),
+                    method="mean", peak=peak)
+    r = compute_mmax(vals, plateau_tolerance=float(tolerance_pct) / 100.0)
+    return dict(value=float(r["mmax"]), n=int(r["n_plateau"]),
+                method=r["method"], peak=peak)
+
+
+def format_reference_type(method_tag: str, ref_key, ref_label="") -> str:
+    """The Reference_Type cell: method first, then the reference.
+
+    ``plateau_mean of Baseline (+)``, or ``mean of +`` when the reference has
+    no label of its own. Starting with the method keeps the cell text in a
+    spreadsheet: a stimulus key such as ``+`` or ``=`` at the start of a cell
+    is read by Excel as a formula, which is how ``+_plateau_mean`` came to
+    show as #NAME?.
+    """
+    key = "" if ref_key is None else str(ref_key)
+    lbl = "" if ref_label is None else str(ref_label).strip()
+    name = f"{lbl} ({key})" if lbl and lbl != key else key
+    return f"{method_tag} of {name}" if name else str(method_tag)
+
+
 def apply_normalisation(
         latency_rows: list[list],
         col: dict,
@@ -123,24 +228,30 @@ def apply_normalisation(
         plateau_tolerance: float = 0.10,
         log_callback=print,
         key_of=None,
+        method_map: dict | None = None,
+        label_map: dict | None = None,
 ) -> None:
     """
     Fill normalisation columns in-place in the trial row list.
 
     For each stim type with a reference designation, computes:
-        Normalised_PTP = trial PTP / reference_mean
+        Normalised_PTP = trial PTP / reference value
 
-    The reference_mean uses plateau detection (compute_mmax) if
-    plateau_tolerance > 0, otherwise uses the simple mean of all
-    reference trials.
+    The reference value is the mean, the median or the plateau mean of the
+    reference's trials, chosen per normalised group in ``method_map``. A
+    group with no entry there uses the plateau rule at ``plateau_tolerance``,
+    which is what every session saved before the choice existed was run
+    with, so a re-run reproduces its results.
 
     Parameters
     ----------
     latency_rows    : list of rows indexed by col dict
     col             : {column_name: row_index}
-    stim_ptps       : {group_key: [ptp_val, ...]}
+    stim_ptps       : {group_key: [ptp_val, ...]} -- the reference pool. The
+                      caller leaves out Removed and Excluded trials.
     reference_map   : {group_key: ref_group_key}  —  "" / None = no normalisation
-    plateau_tolerance: fraction of peak for plateau detection (0 = simple mean)
+    plateau_tolerance: fraction of peak for plateau detection (0 = simple
+                      mean), for groups with no ``method_map`` entry
     key_of          : row -> the group key reference_map is keyed by. Defaults
                       to the StimType column, which is the group key only for
                       a recording without conditions. With conditions a row
@@ -148,6 +259,10 @@ def apply_normalisation(
                       B·haptic, so the caller passes the rule that rebuilds the
                       key (pipeline.group_key_for); without it every
                       condition-split row was skipped and left blank.
+    method_map      : {group_key: {"method": "mean"|"median"|"plateau",
+                      "tolerance": percent}}
+    label_map       : {group_key: label}, for naming the reference in
+                      Reference_Type
 
     Anything designated on tab 1a that cannot be applied is logged with a ⚠️:
     a reference with no usable trials, and a group that ends up with no
@@ -155,45 +270,62 @@ def apply_normalisation(
     """
     if not latency_rows or not reference_map:
         return
+    label_map = label_map or {}
+    _fallback_pct = float(plateau_tolerance or 0.0) * 100.0
 
-    # ── Compute reference mean for each referenced stim ───────────────────────
-    ref_means: dict[str, tuple[float, int, str]] = {}  # {ref_stim: (mean, n, method)}
-    for ref_st in sorted(set(v for v in reference_map.values() if v)):
-        _users = sorted(k for k, v in reference_map.items() if v == ref_st)
+    def _method_for(target):
+        spec = reference_method_spec((method_map or {}).get(target),
+                                     fallback_tolerance_pct=_fallback_pct)
+        return spec if spec is not None else ("plateau", _fallback_pct)
+
+    # ── Compute the reference value for each (reference, method) pair ────────
+    # Keyed by the method as well as the reference, because two groups may
+    # share a reference and summarise it differently.
+    ref_values: dict[tuple, tuple] = {}   # {(ref, method, tol): (value, n, tag)}
+    target_key: dict[str, tuple] = {}     # {target: (ref, method, tol)}
+    _warned: set = set()
+    for target, ref_st in sorted(reference_map.items()):
+        if not ref_st:
+            continue
         if ref_st not in stim_ptps:
-            log_callback(
-                f"⚠️  Normalisation: reference '{ref_st}' (chosen on tab 1a "
-                f"for {', '.join(_users)}) has no trials in this file, so "
-                f"{'that group is' if len(_users) == 1 else 'those groups are'} "
-                f"not normalised.")
+            if ref_st not in _warned:
+                _users = sorted(k for k, v in reference_map.items() if v == ref_st)
+                log_callback(
+                    f"⚠️  Normalisation: reference '{ref_st}' (chosen on tab 1a "
+                    f"for {', '.join(_users)}) has no trials in this file, so "
+                    f"{'that group is' if len(_users) == 1 else 'those groups are'} "
+                    f"not normalised.")
+                _warned.add(ref_st)
             continue
-        vals = [v for v in stim_ptps[ref_st]
-                if v is not None and np.isfinite(v) and v > 0]
-        if not vals:
-            log_callback(
-                f"⚠️  Normalisation: reference '{ref_st}' has no usable PTP "
-                f"values (none above zero), so {', '.join(_users)} "
-                f"{'is' if len(_users) == 1 else 'are'} not normalised.")
+        method, tol = _method_for(target)
+        k = (ref_st, method, tol if method == "plateau" else None)
+        target_key[target] = k
+        if k in ref_values:
             continue
-        if plateau_tolerance > 0:
-            r = compute_mmax(vals, plateau_tolerance=plateau_tolerance)
-            ref_means[ref_st] = (r["mmax"], r["n_plateau"], r["method"])
+        r = compute_reference_value(stim_ptps[ref_st], method, tol)
+        if r["n"] == 0:
+            if ref_st not in _warned:
+                _users = sorted(t for t, v in reference_map.items() if v == ref_st)
+                log_callback(
+                    f"⚠️  Normalisation: reference '{ref_st}' has no usable PTP "
+                    f"values (none above zero), so {', '.join(_users)} "
+                    f"{'is' if len(_users) == 1 else 'are'} not normalised.")
+                _warned.add(ref_st)
+            continue
+        ref_values[k] = (r["value"], r["n"], r["method"])
+        if r["method"] in ("plateau_mean", "peak"):
             log_callback(
-                f"📐 Reference '{ref_st}': {r['mmax']:.3f} mV  "
-                f"({r['method']}, {r['n_plateau']} trial(s), "
-                f"plateau ≥ {100 - int(plateau_tolerance*100)}% of peak {r['peak_ptp']:.3f} mV)"
-            )
+                f"📐 Reference '{ref_st}': {r['value']:.3f} mV  "
+                f"({r['method']}, {r['n']} trial(s), "
+                f"plateau ≥ {100 - tol:g}% of peak {r['peak']:.3f} mV)")
         else:
-            mean_val = float(np.mean(vals))
-            ref_means[ref_st] = (mean_val, len(vals), "mean")
             log_callback(
-                f"📐 Reference '{ref_st}': {mean_val:.3f} mV  "
-                f"(mean of {len(vals)} trials)"
-            )
+                f"📐 Reference '{ref_st}': {r['value']:.3f} mV  "
+                f"({r['method']} of {r['n']} trials)")
 
     # ── Fill rows ─────────────────────────────────────────────────────────────
     ri_type      = col["Reference_Type"]
-    ri_mean      = col["Reference_Mean(mV)"]
+    ri_mean      = col["Reference_Value(mV)"]
     ri_n         = col["Reference_N"]
     ri_norm      = col["Normalised_PTP"]
     ri_ptp       = col["PTP(mV)"]
@@ -210,9 +342,9 @@ def apply_normalisation(
     n_done: dict[str, int] = {}
 
     for row in latency_rows:
-        st       = key_of(row)
-        ref_st   = reference_map.get(st, "")
-        if not ref_st or ref_st not in ref_means:
+        st  = key_of(row)
+        k   = target_key.get(st)
+        if k is None or k not in ref_values:
             continue
         ptp = row[ri_ptp]
         try:
@@ -220,27 +352,44 @@ def apply_normalisation(
         except (TypeError, ValueError):
             continue
 
-        mean_ref, n_ref, method = ref_means[ref_st]
-        if mean_ref <= 0:
+        mean_ref, n_ref, method = ref_values[k]
+        if not np.isfinite(mean_ref) or mean_ref <= 0:
             continue
+        ref_st = k[0]
 
-        row[ri_type] = f"{ref_st}_{method}"
+        row[ri_type] = format_reference_type(method, ref_st,
+                                             label_map.get(ref_st, ""))
         row[ri_mean] = round(mean_ref, 4)
         row[ri_n]    = n_ref
         row[ri_norm] = round(ptp_f / mean_ref, 4)
         n_done[st] = n_done.get(st, 0) + 1
-        # Normalised_PTP / PreStimRMS
-        if ri_norm_rms is not None and ri_rms is not None:
-            try:
-                _rms = float(row[ri_rms])
-                _norm_ptp = ptp_f / mean_ref
-                row[ri_norm_rms] = round(_norm_ptp / _rms, 4) if _rms > 0 else None
-            except (TypeError, ValueError):
-                pass
-        # Normalised_Adjusted_PTP_QR = Adjusted_PTP_QR / raw reference mean.
-        # Denominator is deliberately the RAW reference mean (M-wave/Mmax is not
+        # Normalised_PTP / PreStimRMS. Derived from the row's own
+        # PTP_per_PreStimRMS, which was computed from the full-precision
+        # pre-stimulus RMS: the PreStimRMS cell is rounded to 4 decimals, and
+        # at the sub-microvolt levels of a quiet baseline that leaves one
+        # significant figure, so dividing by the cell made this column
+        # disagree with PTP_per_PreStimRMS / Reference_Value.
+        if ri_norm_rms is not None:
+            _done = False
+            if ri_ptp_rms is not None:
+                try:
+                    _pr = float(row[ri_ptp_rms])
+                    if np.isfinite(_pr):
+                        row[ri_norm_rms] = round(_pr / mean_ref, 4)
+                        _done = True
+                except (TypeError, ValueError):
+                    pass
+            if not _done and ri_rms is not None:
+                try:
+                    _rms = float(row[ri_rms])
+                    row[ri_norm_rms] = (round(ptp_f / mean_ref / _rms, 4)
+                                        if _rms > 0 else None)
+                except (TypeError, ValueError):
+                    pass
+        # Normalised_Adjusted_PTP_QR = Adjusted_PTP_QR / raw reference value.
+        # Denominator is deliberately the RAW reference (M-wave/Mmax is not
         # excitability-compensated), so this is the excitability-compensated PTP
-        # expressed as a fraction of the muscle's maximal response.
+        # expressed as a fraction of the reference response.
         if ri_norm_adj is not None and ri_adj is not None:
             try:
                 _adj = float(row[ri_adj])
@@ -252,7 +401,8 @@ def apply_normalisation(
     # trial normalised, is the silent failure this check exists for: the rows
     # did not match tab 1a's group key. Say so rather than leave a blank column.
     for target, ref_st in sorted(reference_map.items()):
-        if ref_st and ref_st in ref_means and not n_done.get(target):
+        if ref_st and target_key.get(target) in ref_values \
+                and not n_done.get(target):
             log_callback(
                 f"⚠️  Normalisation: '{target}' was set to be normalised to "
                 f"'{ref_st}', but no '{target}' trial was normalised. Its "
@@ -606,3 +756,278 @@ def apply_emg_compensation(
                 f"🧮 EMG compensation '{label}': {r['status']} "
                 f"(n={r['n']}) — adjusted = raw amplitude"
             )
+
+
+#: Renamed with the mean / median / plateau choice: a median under a "Mean"
+#: heading would misdescribe the column. Files written before the rename are
+#: read through this, so tab 1d can still update them.
+LEGACY_REFERENCE_COLUMNS = {"Reference_Mean(mV)": "Reference_Value(mV)"}
+
+
+def upgrade_reference_columns(df):
+    """Rename pre-rename reference columns in a trials or summary table.
+
+    In place, and returns the table. Where both the old and new names exist
+    the new one wins and the old one is dropped.
+    """
+    for old, new in LEGACY_REFERENCE_COLUMNS.items():
+        if old in df.columns:
+            if new in df.columns:
+                df.drop(columns=[old], inplace=True)
+            else:
+                df.rename(columns={old: new}, inplace=True)
+    return df
+
+
+def apply_normalisation_pair(main_csv: str, ref_csv: str,
+                             stim_map: dict | None = None,
+                             plateau_tol: float = 0.10,
+                             method: str | None = None) -> str:
+    """Apply normalisation from ref_csv to main_csv.
+
+    stim_map : {main_stim_type: ref_stim_type} or None.
+        When None, all trials in ref_csv are used as the reference pool.
+        When provided, each main stim type is normalised using only the
+        corresponding ref stim type trials from ref_csv.
+        A ref_stim_type of None means skip that main stim type.
+    plateau_tol : fraction of the peak for the plateau rule.
+    method : "mean", "median" or "plateau". None is the plateau rule, which
+        is what this tab did before the choice existed.
+
+    The reference pool is the reference's trials not marked Removed or
+    Excluded.
+    """
+    import os
+    import pandas as _pd
+    import numpy as _np
+
+    _method = (method or "plateau").strip().lower()
+    if _method not in REFERENCE_METHODS:
+        _method = "plateau"
+    _tol_pct = float(plateau_tol or 0.0) * 100.0
+
+    df_main = upgrade_reference_columns(_pd.read_csv(main_csv))
+    df_ref  = _pd.read_csv(ref_csv)
+
+    _ptp_col   = "PTP(mV)"
+    _norm_col  = "Normalised_PTP"
+    _rtype_col = "Reference_Type"
+    _rmean_col = "Reference_Value(mV)"
+    _rn_col    = "Reference_N"
+
+    for col in [_norm_col, _rtype_col, _rmean_col, _rn_col,
+                "Normalised_PTP_per_PreStimRMS",
+                "Normalised_Adjusted_PTP_QR"]:
+        if col not in df_main.columns:
+            df_main[col] = ""
+        df_main[col] = df_main[col].astype(object)
+
+    has_stim_col = "StimType" in df_main.columns and "StimType" in df_ref.columns
+
+    def _norm_per_rms(mask, ref_value):
+        """Normalised_PTP_per_PreStimRMS from the row's PTP_per_PreStimRMS.
+
+        That column was computed from the full-precision pre-stimulus RMS;
+        the PreStimRMS cell is rounded, so dividing by it disagreed with
+        PTP_per_PreStimRMS / Reference_Value. Older files without the column
+        fall back to PreStimRMS.
+        """
+        if "PTP_per_PreStimRMS" in df_main.columns:
+            _pr = _pd.to_numeric(df_main.loc[mask, "PTP_per_PreStimRMS"],
+                                 errors="coerce")
+            df_main.loc[mask, "Normalised_PTP_per_PreStimRMS"] = \
+                (_pr / ref_value).round(4)
+        elif "PreStimRMS" in df_main.columns:
+            _rms = _pd.to_numeric(df_main.loc[mask, "PreStimRMS"],
+                                  errors="coerce")
+            _p = _pd.to_numeric(df_main.loc[mask, _ptp_col], errors="coerce")
+            df_main.loc[mask, "Normalised_PTP_per_PreStimRMS"] = \
+                ((_p / ref_value) / _rms).round(4)
+
+    def _update_summary(summary_csv, trials_df):
+        """Recompute normalisation columns in a summary CSV from updated trials data."""
+        if not os.path.isfile(summary_csv):
+            return
+        df_sum = upgrade_reference_columns(_pd.read_csv(summary_csv))
+        for col in ["Mean_Normalised_PTP", "SD_Normalised_PTP",
+                    "Reference_Type", "Reference_Value(mV)", "Reference_N",
+                    "Mean_PTP_per_PreStimRMS", "SD_PTP_per_PreStimRMS",
+                    "Mean_Normalised_PTP_per_PreStimRMS", "SD_Normalised_PTP_per_PreStimRMS",
+                    "Mean_Normalised_Adjusted_PTP_QR", "SD_Normalised_Adjusted_PTP_QR"]:
+            if col not in df_sum.columns:
+                df_sum[col] = _np.nan
+            df_sum[col] = df_sum[col].astype(object)
+
+        clean = trials_df[~trials_df["Outlier_Decision"].isin(EXCLUDED_DECISIONS)].copy()
+        for col in ["Normalised_PTP", "PTP_per_PreStimRMS",
+                    "Normalised_PTP_per_PreStimRMS",
+                    "Normalised_Adjusted_PTP_QR",
+                    "Reference_Value(mV)", "Reference_N"]:
+            if col in clean.columns:
+                clean[col] = _pd.to_numeric(clean[col], errors='coerce')
+
+        # Match on Condition as well as StimType when both tables carry it:
+        # a summary row per condition (A·haptic, A·no_haptic) matched on
+        # StimType alone was given the mean of every A trial, conditions
+        # pooled. Missing conditions read as "" on both sides.
+        _by_cond = ("Condition" in df_sum.columns
+                    and "Condition" in clean.columns)
+        if _by_cond:
+            _clean_cond = clean["Condition"].fillna("").astype(str) \
+                .replace({"n/a": ""})
+        for idx, row in df_sum.iterrows():
+            st   = row.get("StimType", "")
+            grp  = clean[clean["StimType"] == st] if "StimType" in clean.columns                        else clean
+            if _by_cond:
+                _c = row.get("Condition", "")
+                _c = "" if (_c is None or (isinstance(_c, float)
+                                           and _np.isnan(_c))) else str(_c)
+                _c = "" if _c == "n/a" else _c
+                grp = grp[_clean_cond.loc[grp.index] == _c]
+            if len(grp) == 0:
+                continue
+            # Normalised_PTP
+            _g = grp["Normalised_PTP"].dropna() if "Normalised_PTP" in grp.columns else _pd.Series(dtype=float)
+            if len(_g) > 0:
+                df_sum.at[idx, "Mean_Normalised_PTP"] = round(float(_g.mean()), 4)
+                df_sum.at[idx, "SD_Normalised_PTP"]   = round(float(_g.std(ddof=1)), 4) if len(_g) > 1 else _np.nan
+            # Reference info — take first non-null value
+            for _rc in ["Reference_Type", "Reference_Value(mV)", "Reference_N"]:
+                if _rc in grp.columns:
+                    _rv = grp[_rc].dropna()
+                    _rv = _rv[_rv.astype(str) != ""]
+                    if len(_rv) > 0:
+                        df_sum.at[idx, _rc] = _rv.iloc[0]
+            # PTP_per_PreStimRMS
+            _g2 = grp["PTP_per_PreStimRMS"].dropna() if "PTP_per_PreStimRMS" in grp.columns else _pd.Series(dtype=float)
+            if len(_g2) > 0:
+                df_sum.at[idx, "Mean_PTP_per_PreStimRMS"] = round(float(_g2.mean()), 4)
+                df_sum.at[idx, "SD_PTP_per_PreStimRMS"]   = round(float(_g2.std(ddof=1)), 4) if len(_g2) > 1 else _np.nan
+            # Normalised_PTP_per_PreStimRMS
+            _g3 = grp["Normalised_PTP_per_PreStimRMS"].dropna() if "Normalised_PTP_per_PreStimRMS" in grp.columns else _pd.Series(dtype=float)
+            if len(_g3) > 0:
+                df_sum.at[idx, "Mean_Normalised_PTP_per_PreStimRMS"] = round(float(_g3.mean()), 4)
+                df_sum.at[idx, "SD_Normalised_PTP_per_PreStimRMS"]   = round(float(_g3.std(ddof=1)), 4) if len(_g3) > 1 else _np.nan
+            # Normalised_Adjusted_PTP_QR (re-derived against the new reference)
+            _g4 = grp["Normalised_Adjusted_PTP_QR"].dropna() if "Normalised_Adjusted_PTP_QR" in grp.columns else _pd.Series(dtype=float)
+            if len(_g4) > 0:
+                df_sum.at[idx, "Mean_Normalised_Adjusted_PTP_QR"] = round(float(_g4.mean()), 4)
+                df_sum.at[idx, "SD_Normalised_Adjusted_PTP_QR"]   = round(float(_g4.std(ddof=1)), 4) if len(_g4) > 1 else _np.nan
+
+        df_sum.to_csv(summary_csv, index=False)
+
+    def _label_of(ref_st):
+        if "Stim_Label" not in df_ref.columns:
+            return ""
+        _l = df_ref.loc[df_ref["StimType"] == ref_st, "Stim_Label"].dropna()
+        _l = _l[_l.astype(str).str.strip() != ""]
+        return str(_l.iloc[0]) if len(_l) else ""
+
+    if stim_map and has_stim_col:
+        # Per-stim-type normalisation
+        msgs = []
+        for main_st, ref_st in stim_map.items():
+            if ref_st is None:
+                continue  # user chose to skip this stim type
+
+            # Reference pool: clean trials of ref_st in df_ref
+            ref_mask = (df_ref["StimType"] == ref_st) & \
+                       (~df_ref["Outlier_Decision"].isin(EXCLUDED_DECISIONS))
+            ref_ptps = _pd.to_numeric(
+                df_ref.loc[ref_mask, _ptp_col], errors='coerce').dropna().tolist()
+
+            if not ref_ptps:
+                msgs.append(f"⚠️  No clean {ref_st} trials in reference")
+                continue
+
+            result   = compute_reference_value(ref_ptps, _method, _tol_pct)
+            ref_mean = result["value"]
+            ref_n    = result["n"]
+            ref_type = format_reference_type(result["method"], ref_st,
+                                             _label_of(ref_st))
+
+            if not _np.isfinite(ref_mean) or ref_mean <= 0:
+                msgs.append(f"⚠️  Could not compute a reference value for {ref_st}")
+                continue
+
+            # Apply to matching main stim type
+            main_mask = (df_main["StimType"] == main_st) & \
+                        (~df_main["Outlier_Decision"].isin(EXCLUDED_DECISIONS))
+            ptps = _pd.to_numeric(df_main.loc[main_mask, _ptp_col], errors='coerce')
+            df_main.loc[main_mask, _norm_col]  = (ptps / ref_mean).round(4)
+            df_main.loc[main_mask, _rtype_col] = ref_type
+            df_main.loc[main_mask, _rmean_col] = round(ref_mean, 4)
+            df_main.loc[main_mask, _rn_col]    = ref_n
+            _norm_per_rms(main_mask, ref_mean)
+            # Normalised_Adjusted_PTP_QR = Adjusted_PTP_QR / raw reference value
+            if "Adjusted_PTP_QR(mV)" in df_main.columns:
+                _adj_vals = _pd.to_numeric(df_main.loc[main_mask, "Adjusted_PTP_QR(mV)"], errors="coerce")
+                df_main.loc[main_mask, "Normalised_Adjusted_PTP_QR"] = \
+                    (_adj_vals / ref_mean).round(4)
+            msgs.append(f"✓  {main_st} → {ref_type} "
+                        f"({ref_mean:.3f} mV, n={ref_n})")
+
+        df_main.to_csv(main_csv, index=False)
+        # Update summary files
+        # Resolved through the layout, not by editing the path.
+        # Summary and trials no longer share a folder.
+        from .results_layout import sibling as _sib
+        _summary_csv_ps      = _sib(main_csv, "summary.csv")
+        _summary_with_out_ps = _sib(main_csv, "summary_with_outliers.csv")
+        _update_summary(_summary_csv_ps, df_main)
+        # summary_with_outliers built from same trials df (all rows, clean filtering inside)
+        _update_summary(_summary_with_out_ps, df_main)
+        return f"✅  {os.path.basename(main_csv)}:\n" + "\n".join(f"    {m}" for m in msgs)
+
+    else:
+        # Single pool — use all clean ref trials regardless of stim type
+        ref_mask = ~df_ref["Outlier_Decision"].isin(EXCLUDED_DECISIONS)
+        ref_ptps = _pd.to_numeric(
+            df_ref.loc[ref_mask, _ptp_col], errors='coerce').dropna().tolist()
+
+        if not ref_ptps:
+            return (f"⚠️  {os.path.basename(ref_csv)}: "
+                    f"no clean trials found in reference file")
+
+        result   = compute_reference_value(ref_ptps, _method, _tol_pct)
+        ref_mean = result["value"]
+        ref_n    = result["n"]
+        _stem    = os.path.basename(ref_csv)
+        for _sfx in ("_trials.csv", ".csv"):
+            if _stem.endswith(_sfx):
+                _stem = _stem[:-len(_sfx)]
+                break
+        ref_type = format_reference_type(result["method"], _stem)
+
+        if not _np.isfinite(ref_mean) or ref_mean <= 0:
+            return (f"⚠️  {os.path.basename(ref_csv)}: "
+                    f"could not compute a reference value")
+
+        mask = ~df_main["Outlier_Decision"].isin(EXCLUDED_DECISIONS)
+        ptps = _pd.to_numeric(df_main.loc[mask, _ptp_col], errors='coerce')
+        df_main.loc[mask, _norm_col]  = (ptps / ref_mean).round(4)
+        df_main.loc[mask, _rtype_col] = ref_type
+        df_main.loc[mask, _rmean_col] = round(ref_mean, 4)
+        df_main.loc[mask, _rn_col]    = ref_n
+        _norm_per_rms(mask, ref_mean)
+        # Normalised_Adjusted_PTP_QR = Adjusted_PTP_QR / raw reference value
+        if "Adjusted_PTP_QR(mV)" in df_main.columns:
+            _adj_vals = _pd.to_numeric(df_main.loc[mask, "Adjusted_PTP_QR(mV)"], errors="coerce")
+            df_main.loc[mask, "Normalised_Adjusted_PTP_QR"] = \
+                (_adj_vals / ref_mean).round(4)
+
+        df_main.to_csv(main_csv, index=False)
+
+    # _trials_with_outliers.csv removed — _trials.csv contains all trials
+
+    # ── Update summary files ─────────────────────────────────────────────
+    from .results_layout import sibling as _sib
+    _summary_csv      = _sib(main_csv, "summary.csv")
+    _summary_with_out = _sib(main_csv, "summary_with_outliers.csv")
+    _update_summary(_summary_csv, df_main)
+    # summary_with_outliers uses same df (all rows, clean filtering inside _update_summary)
+    _update_summary(_summary_with_out, df_main)
+
+    return (f"✅ {os.path.basename(main_csv)}: "
+            f"normalised to {ref_type} = {ref_mean:.4f} mV "
+            f"(N={ref_n}, from {os.path.basename(ref_csv)})")

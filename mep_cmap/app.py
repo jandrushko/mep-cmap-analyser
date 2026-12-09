@@ -87,7 +87,9 @@ from .filters import adaptive_mains_cancel
 from .detection import detect_mep_onset_peak_fraction
 from .inspector import DataInspectorWindow
 from .pipeline       import run_pipeline
-from .normalisation import EXCLUDED_DECISIONS
+from .normalisation import (EXCLUDED_DECISIONS, REFERENCE_METHODS,
+                            REFERENCE_METHOD_LABELS,
+                            default_reference_method, reference_method_spec)
 from .preferences    import prefs, apply_scaling, accent_button_kw
 from .stage2         import Stage2Mixin
 from .filter_preview import FilterPreviewMixin
@@ -480,10 +482,20 @@ COLUMN_HELP = {
         "None leaves the amplitudes as measured. External references, from a "
         "different file, are configured on tab 1d."
     ),
-    "Plateau (%)": (
-        "Tolerance for deciding that a recruitment curve has reached its "
-        "plateau, as a percentage. Larger accepts more variation between the "
-        "largest responses before calling them a plateau."
+    "Reference value": (
+        "How the reference chosen in 'Normalise to' is summarised before "
+        "each trial is divided by it.\n\n"
+        "Mean: the mean of the reference's trials. Right for a test pulse or "
+        "baseline block, and what a manual check would use.\n"
+        "Median: the median of those trials, less swayed by a few large "
+        "responses.\n"
+        "Plateau mean: the mean of the trials within the tolerance (%) of the "
+        "largest, the peak if fewer than two qualify. Meant for an M-wave "
+        "recruitment curve, where Mmax is the plateau.\n\n"
+        "Trials removed in outlier review or excluded in the Data Inspector "
+        "are left out. A new row starts on Plateau mean for a peripheral "
+        "nerve reference and Mean otherwise; sessions saved before this "
+        "choice existed keep the plateau rule they were run with."
     ),
     "Stim type": (
         "What delivered this stimulus. It selects which set of latency "
@@ -549,6 +561,8 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         # stim_type -> 'detected' | 'manual', for the sidecar
         self.delay_source_map  = {}
         self.reference_map     = {}
+        # {group: {"method": "mean"|"median"|"plateau", "tolerance": percent}}
+        self.reference_method_map = {}
         self._reference_display = {}
         self.latency_map        = {}
         self.latency_stim_map   = {}
@@ -643,6 +657,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         # self.segments_metadata stays as the CURRENT channel's edits, so
         # everything that reads it is unchanged; this holds the rest.
         self._chan_segment_meta = {}
+        self._outlier_decisions = {}
         # Channels whose 1a setup has been confirmed. Confirmation
         # is per channel because the setup is.
         self._chan_confirmed = set()
@@ -842,82 +857,6 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         dlg.geometry("+%d+%d" % (x, y))
         self.root.wait_window(dlg)
         return result.get('unit')
-
-    def _review_outliers_gui(self, flagged_outliers, fs, pre_ms, post_ms, emg_unit=None):
-        """
-        Interactive review of outlier segments; returns a list containing only
-        the outliers the user chose to KEEP.  Runs entirely on the Tk main thread.
-        """
-        import numpy as np
-        import matplotlib.pyplot as plt
-        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-
-        kept_segments = []        # what the user keeps
-
-        # ───────────── helper to display one candidate ────────────────────────
-        def show_next(i: int):
-            if i >= len(flagged_outliers):          # no more → close dialog
-                popup.destroy()
-                return
-
-            out = flagged_outliers[i]
-            emg_seg = out["emg_segment"]
-            t_axis  = np.linspace(-pre_ms, post_ms, len(emg_seg), endpoint=False)
-
-            # ---- draw figure -------------------------------------------------
-            fig, ax = plt.subplots(figsize=(6, 3))
-            ax.plot(t_axis, emg_seg)
-            ax.axvline(0, color="black", linestyle="--")
-            ax.set_xlim(-pre_ms, post_ms)
-            ax.set_title(f'{out["file"]}  –  {out["stim_type"]}  –  seg {out["index"]+1}')
-            ax.set_xlabel("Time (ms)")
-            ax.set_ylabel(f"EMG ({emg_unit})" if emg_unit else "EMG")
-            fig.tight_layout()
-
-            canvas = FigureCanvasTkAgg(fig, master=popup)
-            canvas.draw()
-            canvas.get_tk_widget().pack()
-
-            # ---- update stats read‑out --------------------------------------
-            stats_lbl.config(text=(
-                f"Pre‑stim RMS: {out['rms']:.4f}  (z = {out['z_rms']:.2f})\n"
-                f"MEP PTP:      {out['ptp']:.4f}  (z = {out['z_ptp']:.2f})"
-            ))
-
-            # ---- button callbacks -------------------------------------------
-            def _keep():
-                kept_segments.append(out)
-                canvas.get_tk_widget().destroy()
-                plt.close(fig)
-                show_next(i + 1)
-
-            def _remove():
-                canvas.get_tk_widget().destroy()
-                plt.close(fig)
-                show_next(i + 1)
-
-            keep_btn.config(command=_keep)
-            remove_btn.config(command=_remove)
-
-        # ───────────── Tk dialog scaffold ────────────────────────────────────
-        popup = tk.Toplevel(self.root)
-        popup.title("Review Outliers")
-
-        stats_lbl = tk.Label(popup, text="", font=("Arial", 10))
-        stats_lbl.pack(pady=5)
-
-        btn_frame = tk.Frame(popup); btn_frame.pack(pady=8)
-        keep_btn   = tk.Button(btn_frame, text="Keep",   width=15)
-        keep_btn.pack(side="left",  padx=20)
-        remove_btn = tk.Button(btn_frame, text="Remove", width=15)
-        remove_btn.pack(side="right", padx=20)
-
-        show_next(0)            # start with the first flagged segment
-        popup.grab_set()        # make modal
-        self.root.wait_window(popup)
-
-        return kept_segments
-
 
     # ------------------------------------------------------------------
     def _log_gui(self, text: str):
@@ -1436,6 +1375,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         self._chan_settings_keys = (
             "label_map", "color_map", "window_map", "gap_ms_map",
             "delay_ms_map", "delay_source_map", "csp_types", "reference_map",
+            "reference_method_map",
             "latency_map", "latency_stim_map", "latency_muscle_map",
             "_reference_display",
         )
@@ -1653,6 +1593,25 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             latency_map           = dict(self.latency_map),
             onset_anchor          = self.onset_anchor.get(),
             onset_anchor_halfwidth_ms = self.onset_anchor_halfwidth.get(),
+            # Silent-period settings. The worker reads every one of these
+            # with params.get(..., default), and none was ever put here, so
+            # the analysis always ran on the defaults while the Data
+            # Inspector used the values on screen. csp_types is the flat
+            # fallback for sessions with no per-channel setup.
+            csp_search_end_ms     = self.csp_search_end_ms.get(),
+            csp_min_silence_ms    = self.csp_min_silence_ms.get(),
+            csp_min_return_ms     = self.csp_min_return_ms.get(),
+            csp_criterion         = self.csp_criterion.get(),
+            csp_significance      = self.csp_significance.get(),
+            csp_n_boot            = self.csp_n_boot.get(),
+            csp_max_mep_offset_ms = self.csp_max_mep_offset_ms.get(),
+            csp_types             = set(self.csp_types),
+            # Tab 1c "Generate individual plots". Never reached the
+            # pipeline, so plots were drawn whatever it said.
+            generate_individual_plots = self.generate_individual_plots.get(),
+            # Tab 1c "Compute AUC". Only the Data Inspector read it, so the
+            # results carried AUC whether it was ticked or not.
+            enable_auc            = self.enable_auc_global.get(),
 
             # misc
             enable_inspector  = self.enable_inspector.get(),
@@ -1684,6 +1643,8 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             limb              = getattr(self.study_metadata, "limb", ""),
             measure           = getattr(self.study_metadata, "measure", ""),
             reference_map          = self.reference_map.copy(),
+            reference_method_map   = {k: dict(v) for k, v in
+                                      (self.reference_method_map or {}).items()},
             mmax_file              = self.mmax_file.get(),
             plateau_tolerance      = self.plateau_tolerance.get() / 100.0,
             extra_channel_indices  = list(self.extra_channel_indices),
@@ -2209,12 +2170,21 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                     limb                 = params.get("limb", ""),
                     measure              = params.get("measure", ""),
                     reference_map         = _own("reference_map", {}),
+                    reference_method_map  = _own("reference_method_map", {}),
                     mmax_file             = params.get("mmax_file", ""),
                     plateau_tolerance     = params.get("plateau_tolerance", 0.10),
                     extra_channel_indices = params.get("extra_channel_indices", []),
                     wide_window_s         = params.get("wide_window_s", 3.0),
+                    enable_individual_plots = params.get(
+                        "generate_individual_plots", True),
+                    enable_auc            = params.get("enable_auc", True),
                     derivatives_root     = params["derivatives_root"],
                 )
+                # This channel's outlier decisions, saved with the session so a
+                # re-run reuses them rather than asking again.
+                _dec = (_outcome or {}).get("outlier_decisions") or {}
+                if _dec:
+                    self._outlier_decisions.setdefault(str(_ch), {}).update(_dec)
                 for _fname, _why in ((_outcome or {}).get("failed") or []):
                     _run_failures.append((_nm, _fname, _why))
 
@@ -2254,19 +2224,38 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
     # ──────────────────────────────────────────────────────────────
     def _review_outliers_cb(self, flagged, fs, pre_ms, post_ms, unit):
         """
-        Called BY the worker thread, executes the outlier dialog ON the GUI
-        thread, waits, and finally returns the user's decision.
-        """
-        # 1. send a message so the poller can open the dialog
-        self.msg_q.put(("show‑outliers", flagged, fs, pre_ms, post_ms, unit))
+        Called BY the worker thread. Answers outlier review for one stimulus
+        type, returning the flagged items to KEEP.
 
-        # 2. wait until the dialog sets the result
+        Saved decisions are reused: a trial the analyst already decided on
+        (same trial number and stimulus time; see outlier_decisions) is not
+        asked about again. Only trials with no saved decision open the dialog,
+        which runs ON the GUI thread while this waits. An unattended run has no
+        one to ask, so undecided trials stop that file instead of opening a
+        window nobody is watching.
+        """
+        from .outlier_decisions import replay
+        _ch = str(getattr(self, "_review_channel_idx", self.channel_idx))
+        _st = flagged[0]["stim_type"] if flagged else None
+        _saved = ((getattr(self, "_outlier_decisions", None) or {})
+                  .get(_ch, {}) or {}).get(_st) or []
+        kept, unmatched = replay(_saved, flagged, fs)
+        _reused = len(flagged) - len(unmatched)
+        if _reused:
+            self.msg_q.put(("log", f"   \u267b\ufe0f  {_reused} saved outlier "
+                                   f"decision(s) reused for {_st}"))
+        if not unmatched:
+            return kept
+        if getattr(self, "_unattended", None) is not None:
+            raise RuntimeError(
+                f"{len(unmatched)} flagged trial(s) in '{_st}' have no saved "
+                f"outlier decision; open this file and review them")
+        self.msg_q.put(("show‑outliers", unmatched, fs, pre_ms, post_ms, unit))
         while self._last_outlier_result is None:
             time.sleep(0.05)
-
-        kept = self._last_outlier_result
+        decided = self._last_outlier_result
         self._last_outlier_result = None
-        return kept
+        return kept + list(decided)
 
     def _build_menu(self):
         """Build the application menu bar and attach it to root."""
@@ -3157,6 +3146,8 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             # needs when it compares sessions.
             "column_selection": getattr(self, "column_selection", None),
             "reference_map":    self.reference_map,
+            "reference_method_map": {k: dict(v) for k, v in
+                                     (self.reference_method_map or {}).items()},
             "reference_display": getattr(self, '_reference_display', {}),
             "latency_map":      {k: list(v) for k, v in self.latency_map.items()},
             "latency_stim_map":   dict(self.latency_stim_map),
@@ -3176,6 +3167,11 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                 str(_c): {f"{st}:{i}": {k: _j(v) for k, v in m.items()}
                           for (st, i), m in _mm.items()}
                 for _c, _mm in self._chan_segment_meta.items()},
+            # Outlier-review answers, per channel and stimulus type, so a
+            # re-run reuses them (outlier_decisions.py).
+            "outlier_decisions": {
+                str(_c): {st: list(v) for st, v in (_d or {}).items()}
+                for _c, _d in (getattr(self, "_outlier_decisions", None) or {}).items()},
             "chan_confirmed": sorted(self._chan_confirmed),
             # Keys are strings: JSON has no integer keys, and the loader
             # converts back. A session written before sources were per channel
@@ -3717,6 +3713,12 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         self.delay_ms_map=sess.get("delay_ms_map",{})
         self.delay_source_map=sess.get("delay_source_map",{})
         self.reference_map=sess.get("reference_map",{})
+        # Absent in sessions saved before the mean / median / plateau choice;
+        # an empty map makes every reference the plateau rule they ran with.
+        self.reference_method_map = {
+            k: dict(v) for k, v in
+            (sess.get("reference_method_map") or {}).items()
+            if isinstance(v, dict)}
         self._reference_display=sess.get("reference_display",{})
         _lm = sess.get("latency_map", {})
         self.latency_map = {k: tuple(v) for k, v in _lm.items()} if _lm else {}
@@ -3756,8 +3758,13 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                 self.lp_order_var.set(_i("lp_order",2))
                 self.apply_humbug.set(_b("apply_humbug",False))
                 self.humbug_harmonics.set(_i("humbug_harmonics",6))
-                self.pre_time.set(_i("pre_time",20))
-                self.post_time.set(_i("post_time",400))
+                # Saved as pre_ms/post_ms by _session_payload. Read back under
+                # those names: reading pre_time/post_time found nothing, so
+                # every restored session (and every batch re-run) silently
+                # used 20/400. The old names are still accepted in case any
+                # session was ever written with them.
+                self.pre_time.set(int(s.get("pre_ms", s.get("pre_time", 20))))
+                self.post_time.set(int(s.get("post_ms", s.get("post_time", 400))))
                 self.ptp_start.set(_i("ptp_start",10))
                 self.ptp_end.set(_i("ptp_end",50))
                 self.prestim_ms.set(_i("prestim_ms",100))
@@ -3833,6 +3840,10 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         self.analyse_channels = set(sess.get("analyse_channels") or [])
         _per_chan = sess.get("chan_segment_meta")
         self._chan_segment_meta = {}
+        # Outlier-review answers saved with this session (outlier_decisions).
+        self._outlier_decisions = {
+            str(_k): dict(_v or {})
+            for _k, _v in (sess.get("outlier_decisions") or {}).items()}
         if _per_chan:
             for _k, _v in _per_chan.items():
                 try:
@@ -3924,6 +3935,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         _keep = {}
         for _attr in ("label_map", "color_map", "gap_ms_map", "delay_ms_map",
                       "delay_source_map", "reference_map", "latency_map",
+                      "reference_method_map",
                       "latency_stim_map", "latency_muscle_map", "csp_types",
                       "window_map", "condition_map", "condition_event_rows",
                       "_cond_rows_path",
@@ -4388,6 +4400,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         # updating every one of those sites.
         self.segments_metadata = {}
         self._chan_segment_meta = {}
+        self._outlier_decisions = {}
         # Event sources describe one recording's channels and markers, so they
         # cannot carry to another file any more than a channel index can.
         self.event_sources = {}
@@ -4781,11 +4794,8 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
     # ──────────────────────────────────────────────────────────────────────────
     # Numeric columns that identify a trial rather than measure anything, so they
     # are never offered as a measure to analyse.
-    _ADDON_NON_METRIC_COLS = {
-        "Segment", "Segment_Overall", "Trial", "Stim_Time(s)",
-        "Time_Since_Last_Stim(s)", "Reference_N", "EMGComp_N",
-        "k_trials_averaged",
-    }
+    # Kept as an alias; the list lives in the core (addons.NON_METRIC_COLS).
+    from .addons import NON_METRIC_COLS as _ADDON_NON_METRIC_COLS
 
     def _addon_data_columns(self, source):
         """Numeric columns actually present in the dataset, for a dropdown.
@@ -4811,30 +4821,8 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         if ckey in cache:
             return cache[ckey]
 
-        cols = []
-        if folder and os.path.isdir(folder):
-            try:
-                import glob as _glob
-                import pandas as _pd
-                if source == "group_columns":
-                    pattern = os.path.join(folder, "**", "group_level_LME_ready.csv")
-                else:
-                    pattern = os.path.join(folder, "**", "*_trials.csv")
-                paths = sorted(_glob.glob(pattern, recursive=True))
-                for path in paths[:25]:          # cap: the tab must stay responsive
-                    try:
-                        head = _pd.read_csv(path, nrows=200)
-                    except Exception:
-                        continue
-                    for c in head.columns:
-                        if c in cols or c in self._ADDON_NON_METRIC_COLS:
-                            continue
-                        vals = _pd.to_numeric(head[c], errors="coerce")
-                        if vals.notna().mean() >= 0.5:
-                            cols.append(str(c))
-            except Exception:
-                cols = []
-
+        from .addons import data_columns as _data_columns
+        cols = _data_columns(folder, source)   # the core's scan, shared with the browser
         cache[ckey] = cols
         return cols
 
@@ -5154,24 +5142,44 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             text="Optional: normalise processed results using a reference file's PTP values.\n"
                  "Both files must be fully processed first (First Level).\n"
                  "Select the _trials.csv files from the derivatives/results folder.\n"
-                 "The reference mean is computed using the same plateau detection as "
-                 "internal normalisation: if the reference data has a reliable plateau "
-                 "within the tolerance threshold, the plateau mean is used; "
-                 "otherwise the peak value is used.\n"
+                 "The reference value is the mean, the median or the plateau mean of the "
+                 "reference's trials, leaving out any removed or excluded. The plateau "
+                 "mean, for an M-wave recruitment curve, averages the trials within the "
+                 "tolerance of the largest, or uses the peak if fewer than two qualify.\n"
                  "Results are written back into the main file's _trials.csv in-place.",
             justify="left", wraplength=950, fg="grey"
         ).pack(anchor="w", padx=16, pady=(12, 6))
 
-        # ── Plateau tolerance ─────────────────────────────────────────────────
+        # ── Reference value ───────────────────────────────────────────────────
+        # Plateau mean by default: what this tab always did, and right for the
+        # M-max file it is mostly used with. The tolerance applies to it only.
         tol_row = tk.Frame(f)
         tol_row.pack(anchor="w", padx=16, pady=(0, 8))
-        tk.Label(tol_row, text="Plateau tolerance (%):").pack(side="left")
+        tk.Label(tol_row, text="Reference value:").pack(side="left")
+        self._norm1c_method = tk.StringVar(
+            value=REFERENCE_METHOD_LABELS["plateau"])
+        ttk.Combobox(tol_row, textvariable=self._norm1c_method, width=13,
+                     state="readonly",
+                     values=[REFERENCE_METHOD_LABELS[m]
+                             for m in REFERENCE_METHODS])\
+            .pack(side="left", padx=6)
+        tk.Label(tol_row, text="Plateau tolerance (%):").pack(
+            side="left", padx=(10, 0))
         self._norm1c_plateau = tk.DoubleVar(value=self.plateau_tolerance.get())
-        tk.Spinbox(tol_row, from_=1, to=50, increment=1, width=5,
-                   textvariable=self._norm1c_plateau).pack(side="left", padx=6)
+        _tol_sb = tk.Spinbox(tol_row, from_=1, to=50, increment=1, width=5,
+                             textvariable=self._norm1c_plateau)
+        _tol_sb.pack(side="left", padx=6)
+
+        def _sync_1d_tol(*_):
+            _tol_sb.configure(
+                state="normal"
+                if self._norm1c_method.get() == REFERENCE_METHOD_LABELS["plateau"]
+                else "disabled")
+        self._norm1c_method.trace_add("write", _sync_1d_tol)
+        _sync_1d_tol()
         tk.Label(tol_row,
-            text="Trials within this % of the peak are averaged to form the "
-                 "plateau mean. If fewer than 2 trials qualify, the peak is used.",
+            text="For the plateau mean only: trials within this % of the peak "
+                 "are averaged. If fewer than 2 qualify, the peak is used.",
             fg="grey", font="TkSmallCaptionFont"
         ).pack(side="left", padx=(4, 0))
 
@@ -5368,216 +5376,17 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
 
     def _apply_normalisation_pair(self, main_csv: str, ref_csv: str,
                                    stim_map: dict | None = None) -> str:
-        """Apply normalisation from ref_csv to main_csv.
-
-        stim_map : {main_stim_type: ref_stim_type} or None.
-            When None, all trials in ref_csv are used as the reference pool.
-            When provided, each main stim type is normalised using only the
-            corresponding ref stim type trials from ref_csv.
-            A ref_stim_type of None means skip that main stim type.
-        """
-        import pandas as _pd
-        import numpy as _np
-        from .normalisation import compute_mmax as _cmmax
-
-        df_main = _pd.read_csv(main_csv)
-        df_ref  = _pd.read_csv(ref_csv)
-
-        plateau_tol = self._norm1c_plateau.get() / 100.0
-        _ptp_col   = "PTP(mV)"
-        _norm_col  = "Normalised_PTP"
-        _rtype_col = "Reference_Type"
-        _rmean_col = "Reference_Mean(mV)"
-        _rn_col    = "Reference_N"
-
-        for col in [_norm_col, _rtype_col, _rmean_col, _rn_col,
-                    "Normalised_PTP_per_PreStimRMS",
-                    "Normalised_Adjusted_PTP_QR"]:
-            if col not in df_main.columns:
-                df_main[col] = ""
-            df_main[col] = df_main[col].astype(object)
-
-        has_stim_col = "StimType" in df_main.columns and "StimType" in df_ref.columns
-
-        def _update_summary(summary_csv, trials_df):
-            """Recompute normalisation columns in a summary CSV from updated trials data."""
-            if not os.path.isfile(summary_csv):
-                return
-            df_sum = _pd.read_csv(summary_csv)
-            for col in ["Mean_Normalised_PTP", "SD_Normalised_PTP",
-                        "Reference_Type", "Reference_Mean(mV)", "Reference_N",
-                        "Mean_PTP_per_PreStimRMS", "SD_PTP_per_PreStimRMS",
-                        "Mean_Normalised_PTP_per_PreStimRMS", "SD_Normalised_PTP_per_PreStimRMS",
-                        "Mean_Normalised_Adjusted_PTP_QR", "SD_Normalised_Adjusted_PTP_QR"]:
-                if col not in df_sum.columns:
-                    df_sum[col] = _np.nan
-                df_sum[col] = df_sum[col].astype(object)
-
-            clean = trials_df[~trials_df["Outlier_Decision"].isin(EXCLUDED_DECISIONS)].copy()
-            for col in ["Normalised_PTP", "PTP_per_PreStimRMS",
-                        "Normalised_PTP_per_PreStimRMS",
-                        "Normalised_Adjusted_PTP_QR",
-                        "Reference_Mean(mV)", "Reference_N"]:
-                if col in clean.columns:
-                    clean[col] = _pd.to_numeric(clean[col], errors='coerce')
-
-            # Match on Condition as well as StimType when both tables carry it:
-            # a summary row per condition (A·haptic, A·no_haptic) matched on
-            # StimType alone was given the mean of every A trial, conditions
-            # pooled. Missing conditions read as "" on both sides.
-            _by_cond = ("Condition" in df_sum.columns
-                        and "Condition" in clean.columns)
-            if _by_cond:
-                _clean_cond = clean["Condition"].fillna("").astype(str) \
-                    .replace({"n/a": ""})
-            for idx, row in df_sum.iterrows():
-                st   = row.get("StimType", "")
-                grp  = clean[clean["StimType"] == st] if "StimType" in clean.columns                        else clean
-                if _by_cond:
-                    _c = row.get("Condition", "")
-                    _c = "" if (_c is None or (isinstance(_c, float)
-                                               and _np.isnan(_c))) else str(_c)
-                    _c = "" if _c == "n/a" else _c
-                    grp = grp[_clean_cond.loc[grp.index] == _c]
-                if len(grp) == 0:
-                    continue
-                # Normalised_PTP
-                _g = grp["Normalised_PTP"].dropna() if "Normalised_PTP" in grp.columns else _pd.Series(dtype=float)
-                if len(_g) > 0:
-                    df_sum.at[idx, "Mean_Normalised_PTP"] = round(float(_g.mean()), 4)
-                    df_sum.at[idx, "SD_Normalised_PTP"]   = round(float(_g.std(ddof=1)), 4) if len(_g) > 1 else _np.nan
-                # Reference info — take first non-null value
-                for _rc in ["Reference_Type", "Reference_Mean(mV)", "Reference_N"]:
-                    if _rc in grp.columns:
-                        _rv = grp[_rc].dropna()
-                        if len(_rv) > 0:
-                            df_sum.at[idx, _rc] = _rv.iloc[0]
-                # PTP_per_PreStimRMS
-                _g2 = grp["PTP_per_PreStimRMS"].dropna() if "PTP_per_PreStimRMS" in grp.columns else _pd.Series(dtype=float)
-                if len(_g2) > 0:
-                    df_sum.at[idx, "Mean_PTP_per_PreStimRMS"] = round(float(_g2.mean()), 4)
-                    df_sum.at[idx, "SD_PTP_per_PreStimRMS"]   = round(float(_g2.std(ddof=1)), 4) if len(_g2) > 1 else _np.nan
-                # Normalised_PTP_per_PreStimRMS
-                _g3 = grp["Normalised_PTP_per_PreStimRMS"].dropna() if "Normalised_PTP_per_PreStimRMS" in grp.columns else _pd.Series(dtype=float)
-                if len(_g3) > 0:
-                    df_sum.at[idx, "Mean_Normalised_PTP_per_PreStimRMS"] = round(float(_g3.mean()), 4)
-                    df_sum.at[idx, "SD_Normalised_PTP_per_PreStimRMS"]   = round(float(_g3.std(ddof=1)), 4) if len(_g3) > 1 else _np.nan
-                # Normalised_Adjusted_PTP_QR (re-derived against the new reference)
-                _g4 = grp["Normalised_Adjusted_PTP_QR"].dropna() if "Normalised_Adjusted_PTP_QR" in grp.columns else _pd.Series(dtype=float)
-                if len(_g4) > 0:
-                    df_sum.at[idx, "Mean_Normalised_Adjusted_PTP_QR"] = round(float(_g4.mean()), 4)
-                    df_sum.at[idx, "SD_Normalised_Adjusted_PTP_QR"]   = round(float(_g4.std(ddof=1)), 4) if len(_g4) > 1 else _np.nan
-
-            df_sum.to_csv(summary_csv, index=False)
-
-        if stim_map and has_stim_col:
-            # Per-stim-type normalisation
-            msgs = []
-            for main_st, ref_st in stim_map.items():
-                if ref_st is None:
-                    continue  # user chose to skip this stim type
-
-                # Reference pool: clean trials of ref_st in df_ref
-                ref_mask = (df_ref["StimType"] == ref_st) &                            (~df_ref["Outlier_Decision"].isin(EXCLUDED_DECISIONS))
-                ref_ptps = _pd.to_numeric(
-                    df_ref.loc[ref_mask, _ptp_col], errors='coerce').dropna().tolist()
-
-                if not ref_ptps:
-                    msgs.append(f"⚠️  No clean {ref_st} trials in reference")
-                    continue
-
-                result  = _cmmax(ref_ptps, plateau_tolerance=plateau_tol)
-                ref_mean = result["mmax"]
-                ref_n    = result["n_plateau"]
-                ref_type = result["method"]
-
-                if not ref_mean or ref_mean <= 0:
-                    msgs.append(f"⚠️  Could not compute mean for {ref_st}")
-                    continue
-
-                # Apply to matching main stim type
-                main_mask = (df_main["StimType"] == main_st) &                             (~df_main["Outlier_Decision"].isin(EXCLUDED_DECISIONS))
-                ptps = _pd.to_numeric(df_main.loc[main_mask, _ptp_col], errors='coerce')
-                df_main.loc[main_mask, _norm_col]  = (ptps / ref_mean).round(4)
-                df_main.loc[main_mask, _rtype_col] = ref_type
-                df_main.loc[main_mask, _rmean_col] = round(ref_mean, 4)
-                df_main.loc[main_mask, _rn_col]    = ref_n
-                # Normalised_PTP_per_PreStimRMS
-                if "PreStimRMS" in df_main.columns:
-                    _rms_vals = _pd.to_numeric(df_main.loc[main_mask, "PreStimRMS"], errors="coerce")
-                    _norm_ptp_vals = _pd.to_numeric(df_main.loc[main_mask, _norm_col], errors='coerce')
-                    df_main.loc[main_mask, "Normalised_PTP_per_PreStimRMS"] = \
-                        (_norm_ptp_vals / _rms_vals).round(4)
-                # Normalised_Adjusted_PTP_QR = Adjusted_PTP_QR / raw reference mean
-                if "Adjusted_PTP_QR(mV)" in df_main.columns:
-                    _adj_vals = _pd.to_numeric(df_main.loc[main_mask, "Adjusted_PTP_QR(mV)"], errors="coerce")
-                    df_main.loc[main_mask, "Normalised_Adjusted_PTP_QR"] = \
-                        (_adj_vals / ref_mean).round(4)
-                msgs.append(f"✓  {main_st} → {ref_st} (mean {ref_mean:.3f} mV, n={ref_n})")
-
-            df_main.to_csv(main_csv, index=False)
-            # Update summary files
-            # Resolved through the layout, not by editing the path.
-            # Summary and trials no longer share a folder.
-            from .results_layout import sibling as _sib
-            _summary_csv_ps      = _sib(main_csv, "summary.csv")
-            _summary_with_out_ps = _sib(main_csv, "summary_with_outliers.csv")
-            _update_summary(_summary_csv_ps, df_main)
-            # summary_with_outliers built from same trials df (all rows, clean filtering inside)
-            _update_summary(_summary_with_out_ps, df_main)
-            return f"✅  {os.path.basename(main_csv)}:\n" + "\n".join(f"    {m}" for m in msgs)
-
-        else:
-            # Single pool — use all clean ref trials regardless of stim type
-            ref_mask = ~df_ref["Outlier_Decision"].isin(EXCLUDED_DECISIONS)
-            ref_ptps = _pd.to_numeric(
-                df_ref.loc[ref_mask, _ptp_col], errors='coerce').dropna().tolist()
-
-            if not ref_ptps:
-                return (f"⚠️  {os.path.basename(ref_csv)}: "
-                        f"no clean trials found in reference file")
-
-            result   = _cmmax(ref_ptps, plateau_tolerance=plateau_tol)
-            ref_mean = result["mmax"]
-            ref_n    = result["n_plateau"]
-            ref_type = result["method"]
-
-            if ref_mean is None or ref_mean <= 0:
-                return (f"⚠️  {os.path.basename(ref_csv)}: "
-                        f"could not compute reference mean")
-
-            mask = ~df_main["Outlier_Decision"].isin(EXCLUDED_DECISIONS)
-            ptps = _pd.to_numeric(df_main.loc[mask, _ptp_col], errors='coerce')
-            df_main.loc[mask, _norm_col]  = (ptps / ref_mean).round(4)
-            df_main.loc[mask, _rtype_col] = ref_type
-            df_main.loc[mask, _rmean_col] = round(ref_mean, 4)
-            df_main.loc[mask, _rn_col]    = ref_n
-            # Normalised_PTP_per_PreStimRMS
-            if "PreStimRMS" in df_main.columns:
-                _rms_vals = _pd.to_numeric(df_main.loc[mask, "PreStimRMS"], errors="coerce")
-                df_main.loc[mask, "Normalised_PTP_per_PreStimRMS"] = \
-                    ((ptps / ref_mean) / _rms_vals).round(4)
-            # Normalised_Adjusted_PTP_QR = Adjusted_PTP_QR / raw reference mean
-            if "Adjusted_PTP_QR(mV)" in df_main.columns:
-                _adj_vals = _pd.to_numeric(df_main.loc[mask, "Adjusted_PTP_QR(mV)"], errors="coerce")
-                df_main.loc[mask, "Normalised_Adjusted_PTP_QR"] = \
-                    (_adj_vals / ref_mean).round(4)
-
-            df_main.to_csv(main_csv, index=False)
-
-        # _trials_with_outliers.csv removed — _trials.csv contains all trials
-
-        # ── Update summary files ─────────────────────────────────────────────
-        from .results_layout import sibling as _sib
-        _summary_csv      = _sib(main_csv, "summary.csv")
-        _summary_with_out = _sib(main_csv, "summary_with_outliers.csv")
-        _update_summary(_summary_csv, df_main)
-        # summary_with_outliers uses same df (all rows, clean filtering inside _update_summary)
-        _update_summary(_summary_with_out, df_main)
-
-        return (f"✅ {os.path.basename(main_csv)}: "
-                f"normalised to {ref_type} = {ref_mean:.4f} mV "
-                f"(N={ref_n}, from {os.path.basename(ref_csv)})")
+        """Tab 1d: normalise one pair. The logic is
+        normalisation.apply_normalisation_pair, shared with the browser build;
+        this supplies the tab's reference value choice and plateau tolerance."""
+        from .normalisation import apply_normalisation_pair
+        _label_to_method = {v: k for k, v in REFERENCE_METHOD_LABELS.items()}
+        _m = getattr(self, "_norm1c_method", None)
+        return apply_normalisation_pair(
+            main_csv, ref_csv, stim_map=stim_map,
+            method=_label_to_method.get(_m.get() if _m is not None else "",
+                                        "plateau"),
+            plateau_tol=self._norm1c_plateau.get() / 100.0)
 
     def _browse_mmax_file(self):
         """Browse for an external M-wave reference file."""
@@ -6770,6 +6579,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         # channel index in the previous file are applied to whatever
         # channel happens to share that index in this one.
         self._chan_segment_meta = {}
+        self._outlier_decisions = {}
         self.file_path.set(fe.path)
         self._current_file_entry = fe
         self.log(f"📄 Loading: {fe.basename}")
@@ -7122,6 +6932,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         if target:
             self.segments_metadata = {}   # fresh file — clear any stale edits
             self._chan_segment_meta = {}  # and the per-channel copies
+            self._outlier_decisions = {}
             self._load_file_entry(target)
 
     def _browse_file_path(self, fpath: str, auto_run: bool = False):
@@ -9341,7 +9152,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         headers = ["Stim", "Label", "Colour",
                    "Gap (ms)", "Delay (ms)", "Pre (ms)", "Post (ms)",
                    "Detect CSP",
-                   "Normalise to (internal)", "Plateau (%)",
+                   "Normalise to (internal)", "Reference value",
                    "Stim type", "Muscle group", "Min lat (ms)", "Max lat (ms)"]
         # Each heading carries its own explanation, reached by hovering or
         # clicking the ⓘ. Settings that need a paragraph previously had only
@@ -9365,7 +9176,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         self._lab_entry_delay   = {}
         self._lab_entry_csp     = {}
         self._lab_entry_ref     = {}
-        self._lab_entry_plateau = {}
+        self._lab_entry_method  = {}
         self._lat_min_vars      = {}
         self._lat_max_vars      = {}
         self._lat_stype_vars    = {}
@@ -9459,12 +9270,33 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             ref_cb.grid(row=r, column=8, padx=6, sticky="w")
             self._lab_entry_ref[stim] = (v_ref, ref_cb)
 
-            # Plateau tolerance (per-stim, default from global)
-            v_plat = tk.DoubleVar(value=self.plateau_tolerance.get())
-            tk.Spinbox(inner, from_=1, to=30, increment=1, width=5,
-                       textvariable=v_plat)\
-                .grid(row=r, column=9, padx=4, sticky="w")
-            self._lab_entry_plateau[stim] = v_plat
+            # Reference value: how the chosen reference is summarised. The
+            # tolerance applies to the plateau only, so its box is enabled
+            # only then (see _sync_reference_method below).
+            _tol_default = float(self.plateau_tolerance.get())
+            _spec = reference_method_spec(
+                (self.reference_method_map or {}).get(stim),
+                fallback_tolerance_pct=_tol_default)
+            if _spec is None:
+                # A reference saved before the choice existed was run with the
+                # plateau rule, so it shows that. A new one starts blank and
+                # takes its default from the reference's stim type when the
+                # reference is chosen.
+                _spec = (("plateau" if stim in (self.reference_map or {})
+                          else ""), _tol_default)
+            _rm_cell = tk.Frame(inner)
+            _rm_cell.grid(row=r, column=9, padx=4, sticky="w")
+            v_meth = tk.StringVar(value=REFERENCE_METHOD_LABELS.get(_spec[0], ""))
+            meth_cb = ttk.Combobox(
+                _rm_cell, textvariable=v_meth, width=12, state="readonly",
+                values=[REFERENCE_METHOD_LABELS[m] for m in REFERENCE_METHODS])
+            meth_cb.pack(side="left")
+            v_plat = tk.DoubleVar(value=_spec[1])
+            plat_sb = tk.Spinbox(_rm_cell, from_=1, to=50, increment=1,
+                                 width=4, textvariable=v_plat)
+            plat_sb.pack(side="left", padx=(4, 0))
+            tk.Label(_rm_cell, text="%").pack(side="left")
+            self._lab_entry_method[stim] = (v_meth, meth_cb, v_plat, plat_sb)
 
             # Stim type dropdown
             _def_stype, _def_muscle = prefs.default_latency_key
@@ -9569,6 +9401,37 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         _build_ref_options()
         for v_lbl in self._lab_entry_label.values():
             v_lbl.trace_add("write", lambda *_: _build_ref_options())
+
+        # ── reference value controls follow the reference ─────────────────────
+        # Disabled while 'Normalise to' is None; the tolerance only for
+        # Plateau mean. A row with no method yet takes its default from the
+        # referenced type's stim type the moment a reference is chosen, and
+        # keeps whatever the analyst picks after that.
+        def _sync_reference_method(stim):
+            v_ref, _ = self._lab_entry_ref[stim]
+            v_meth, meth_cb, _v_plat, plat_sb = self._lab_entry_method[stim]
+            ref = self._ref_key_from_display(v_ref.get())
+            if not ref:
+                meth_cb.configure(state="disabled")
+                plat_sb.configure(state="disabled")
+                return
+            if not v_meth.get():
+                _sv = self._lat_stype_vars.get(ref)
+                v_meth.set(REFERENCE_METHOD_LABELS[default_reference_method(
+                    _sv.get() if _sv is not None
+                    else (self.latency_stim_map or {}).get(ref))])
+            meth_cb.configure(state="readonly")
+            plat_sb.configure(
+                state="normal"
+                if v_meth.get() == REFERENCE_METHOD_LABELS["plateau"]
+                else "disabled")
+
+        for _stim in self._lab_entry_method:
+            _v_ref = self._lab_entry_ref[_stim][0]
+            _v_meth = self._lab_entry_method[_stim][0]
+            _v_ref.trace_add("write", lambda *_, s=_stim: _sync_reference_method(s))
+            _v_meth.trace_add("write", lambda *_, s=_stim: _sync_reference_method(s))
+            _sync_reference_method(_stim)
 
         # ── global Mmax file row (shared fallback) ────────────────────────────
 
@@ -9992,11 +9855,29 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         self.reference_map = {}
         for k, (v_ref, _) in self._lab_entry_ref.items():
             sel = v_ref.get()
-            if sel and sel != "None" and sel.startswith("Normalise to "):
-                ref_letter = sel.split("to ")[1].strip().split(" ")[0]
+            ref_letter = self._ref_key_from_display(sel)
+            if ref_letter:
                 self.reference_map[k] = ref_letter
                 self._reference_display = getattr(self, '_reference_display', {})
                 self._reference_display[k] = sel
+        # How each reference is summarised, for the groups that have one.
+        # A row whose method was never set (no reference chosen while the tab
+        # was open) takes the default for its reference's stim type.
+        _label_to_method = {v: k for k, v in REFERENCE_METHOD_LABELS.items()}
+        _stypes = {k: v.get() for k, v in self._lat_stype_vars.items()}
+        self.reference_method_map = {}
+        for k, ref in self.reference_map.items():
+            _w = getattr(self, "_lab_entry_method", {}).get(k)
+            if _w is None:
+                continue
+            v_meth, _cb, v_plat, _sb = _w
+            method = (_label_to_method.get(v_meth.get())
+                      or default_reference_method(_stypes.get(ref)))
+            try:
+                tol = float(v_plat.get())
+            except (tk.TclError, TypeError, ValueError):
+                tol = float(self.plateau_tolerance.get())
+            self.reference_method_map[k] = {"method": method, "tolerance": tol}
 
         # Per-stim latency bounds + stim type/muscle selections
         self.latency_map = {
@@ -10010,6 +9891,18 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         self.latency_muscle_map = {
             k: v.get() for k, v in self._lat_muscle_vars.items()
         }
+
+    @staticmethod
+    def _ref_key_from_display(sel):
+        """The reference key in a 'Normalise to' choice, or "" for None.
+
+        The choices read "Normalise to B  (label)"; the key is the first word
+        after "to".
+        """
+        sel = sel or ""
+        if sel and sel != "None" and sel.startswith("Normalise to "):
+            return sel.split("to ", 1)[1].strip().split(" ")[0]
+        return ""
 
     def _set_confirm_state(self, confirmed):
         """Reflect confirmation in the button, without touching the settings."""

@@ -1,6 +1,6 @@
 # MEP-CMAP Analyser
 
-**Version 1.4.16 | November 2026**  
+**Version 1.5.0 | December 2026**  
 *Authors:* [*Justin W. Andrushko PhD*](https://orcid.org/0000-0003-2258-1689) · [*David A. Cunningham PhD*](https://orcid.org/0000-0003-2246-1548) *(*[*TMS Analysis ToolBox*](https://github.com/CunninghamLab/TMSAnalysisToolBox)*)*  —  *TMSMultiLab*
 
 *Collaborators:* [*Nicholas Holmes PhD*](https://www.birmingham.ac.uk/staff/profiles/sportex/holmes-nick) *·* [*TMSMultiLab*](https://github.com/TMSMultiLab/TMSMultiLab/wiki)
@@ -28,6 +28,77 @@ MEP-CMAP Analyser is a GUI pipeline for EMG data collected with transcranial mag
 Every setting, decision, and manual edit is saved in a sidecar JSON so analyses are fully reproducible and can be re-run or audited at any time.
 
 The tool is not limited to any single measure or paradigm. It handles motor evoked potentials (MEPs), compound muscle action potentials (CMAPs), cortical silent periods (cSPs), M-wave recruitment curves, paired-pulse protocols such as SICI and ICF, and any other time-locked EMG response measurable by peak-to-peak amplitude, onset latency, or area under the curve. It operates on continuous recordings, pre-epoched trial stacks, and EMG bursts recorded without stimulation.
+
+---
+
+## What's New in 1.5.0
+
+**Normalisation now asks how the reference is summarised.** Each stimulus type or
+condition normalised on tab 1a, and each pair on tab 1d, has a *Reference value*
+choice: the mean, the median or the plateau mean of the reference's trials. The
+plateau tolerance applies to the plateau mean only. Every reference used to be a
+plateau mean, the trials within 10% of the largest, which suits an M-wave
+recruitment curve; on a TMS test-pulse baseline it divided each trial by the top
+few baseline trials rather than by the baseline, so normalised values did not
+match a manual check. A new reference starts on the plateau mean for a
+peripheral-nerve reference and on the mean otherwise. Sessions saved before 1.5.0
+keep the plateau rule, so re-running them reproduces their earlier reference.
+
+* Trials removed in outlier review or excluded in the Data Inspector no longer
+  set the reference.
+* `Reference_Mean(mV)` is renamed `Reference_Value(mV)`, since it may now be a
+  median. `Reference_Type` is written method first, for example
+  `mean of Baseline (+)`: the old form began with the stimulus code
+  (`+_plateau_mean`), which Excel reads as a formula and shows as `#NAME?`.
+  Tab 1d still reads trial files written with the old name; scripts reading
+  `Reference_Mean(mV)` need the new one.
+* `Normalised_PTP_per_PreStimRMS` is now `PTP_per_PreStimRMS` divided by the
+  reference value. It had divided by the rounded `PreStimRMS` cell, which keeps
+  one significant figure at the levels of a quiet baseline.
+
+**The figures folder shows the trials the results keep.** Traces, the mean
+trace and its legend leave out removed and excluded trials; `figures_with_outliers`
+keeps every trial. The legend now reads *PTP of mean trace*: the peak-to-peak of
+the averaged waveform, which is never larger than the mean of the trial values.
+Old figures are cleared before a run writes any, and only for the recording
+being run.
+
+**Peak-to-peak amplitude is used at full precision** in the EMG excitability
+compensation, normalisation, detrending and summaries, and rounded to three
+decimals only when written. The two-decimal rounding it replaces moved the
+compensation slope by a median 2.9% on one study.
+
+**Outlier-review decisions are saved with the session** and replayed on
+re-runs, including batch re-runs. A flagged trial the analyst kept is written
+`Kept`.
+
+**Manual and reviewed landmarks are told apart.** `Latency_Source` and
+`MEP_Offset_Source` say `manual` only for a marker dragged in the Data
+Inspector and `reviewed` for an automatic one viewed and kept. A trial where the
+selected detector found nothing and the consensus across detectors was used is
+`consensus_fallback`.
+
+**Also in 1.5.0**
+
+* The tab 1c *Compute AUC* checkbox now switches AUC on and off; trial and
+  summary files had carried AUC whether it was ticked or not.
+* A restored session, and every batch re-run, now uses the epoch window saved
+  with it instead of 20/400 ms.
+* The seven silent-period settings and *Generate individual plots* now reach
+  the analysis; the Data Inspector had shown the chosen values while the run
+  used the defaults.
+* Spike2 recordings are read lazily, loading only the channels analysed. A
+  260 MB recording had peaked near 2 GB of memory. Values are unchanged.
+* Second Level, tab 1d normalisation pairs and the filter preview's
+  time-frequency view now live in the analysis core, which imports without
+  Tkinter, so the browser edition runs the same code. Outputs were compared
+  before and after and are identical.
+
+**What to re-run.** Analyses that used the normalised columns, the
+EMG-compensated columns (`Adjusted_PTP_QR`, `EMGComp_*`) or a silent-period
+setting other than its default, and any analysis restored from a saved session
+or re-run in a batch with an epoch window other than 20/400 ms. Onset detection
+is unchanged, so the detector version stays `2026-modular-v6`.
 
 ---
 
@@ -1564,12 +1635,12 @@ excitability-compensation block when that option is run.
 |`PTP(mV)`, `MEP_RMS(mV)`, `Latency(ms)`, `AUC(mV*s)`|Core response: peak-to-peak amplitude, RMS over the same window, onset latency (`Not Marked` when unresolved), and area under the rectified EMG. `MEP_RMS(mV)` is a window statistic, so a manual peak-marker adjustment in the Inspector changes `PTP(mV)` but not the RMS|
 |`Measure`|Optional auxiliary / manual measurement (blank unless used)|
 |`cSP_Duration(ms)`, `cSP_MEP_Offset(ms)`, `cSP_EMG_Return(ms)`, `cSP_MEP_Ratio(ms/mV)`|Silent-period duration (`Not Marked` when absent), stimulus→cSP-start, stimulus→EMG-return, and cSP ÷ PTP ratio (Orth & Rothwell, 2004 [5])|
-|`MEP_Offset(ms)`, `MEP_Duration(ms)`, `MEP_Offset_Source`|End of the evoked response, its duration from onset, and which rule produced the offset (`manual` / `csp_start` / `envelope` / `none`). Where a silent period is detected, `MEP_Offset(ms)` and `cSP_MEP_Offset(ms)` carry the same value by design — they are the same physical event|
+|`MEP_Offset(ms)`, `MEP_Duration(ms)`, `MEP_Offset_Source`|End of the evoked response, its duration from onset, and which rule produced the offset (`manual` / `reviewed` / `csp_start` / `envelope` / `none`). Where a silent period is detected, `MEP_Offset(ms)` and `cSP_MEP_Offset(ms)` carry the same value by design — they are the same physical event|
 |`Onset_MethodsMedian(ms)`, `Onset_Disagreement(ms)`, `Onset_IQR(ms)`, `Onset_Methods_N`|Populated only when *Compare methods on every trial* is enabled: the median across onset detection methods, the max–min spread, the interquartile range (robust to one stray method), and how many methods found an onset. High disagreement flags a trial for review; it does not mean the reported onset is wrong|
 |`PreStimRMS`, `PreStimPTP`, `PTP_per_PreStimRMS`, `Z_PreStimRMS`|Pre-stimulus baseline EMG: RMS, peak-to-peak, PTP-per-RMS, and standardised RMS|
 |`Z_PTP_Within`, `Z_PTP_Pooled`|PTP z-scores within each condition and pooled across conditions|
 |`PTP_Detrended_WithinCond(mV)` + `_Z`, `PTP_Detrended_Session(mV)` + `_Z`|Amplitude detrended within condition and across the whole session (fatigue / potentiation), each with its z-score|
-|`Reference_Type`, `Reference_Mean(mV)`, `Reference_N`, `Normalised_PTP`, `Normalised_PTP_per_PreStimRMS`|Mmax / reference normalisation: reference used, its mean and N, and the normalised amplitudes|
+|`Reference_Type`, `Reference_Value(mV)`, `Reference_N`, `Normalised_PTP`, `Normalised_PTP_per_PreStimRMS`|Reference normalisation: how the reference was summarised and which reference (e.g. `mean of Baseline (+)`), its value (mean, median or plateau mean) and the trials it used, and the normalised amplitudes. `Reference_Value(mV)` was `Reference_Mean(mV)` before 1.5.0|
 |`Adjusted_PTP_QR(mV)`, `Normalised_Adjusted_PTP_QR`|**Excitability-compensated PTP** — adjusted for spinal motoneurone excitability by quantile regression on pre-stimulus EMG (Carson, 2026 [9]), raw and reference-normalised|
 |`EMGComp_Method`, `EMGComp_N`, `EMGComp_Slope`, `EMGComp_Intercept`, `EMGComp_InterceptWeight`, `EMGComp_Adjustment(mV)`, `EMGComp_PseudoR2`, `EMGComp_Rho_Post`|Excitability-compensation fit: method / status, N, regression coefficients and intercept weighting, per-trial adjustment, and diagnostics (pseudo-R² and residual PTP–EMG correlation)|
 |`Outlier_Decision`, `Manual_Note`|Review outcome (`Not flagged` or your include / exclude decision) and free-text annotation|
@@ -1751,7 +1822,7 @@ The optional Rust extension `mep_cmap_io` provides accelerated I/O for the Spike
 
 If you use MEP-CMAP Analyser in published research, please cite:
 
-> Justin W. Andrushko. (2026). jandrushko/mep-cmap-analyser: MEP-CMAP Analyser (Version v1.4.16) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21810844
+> Justin W. Andrushko. (2026). jandrushko/mep-cmap-analyser: MEP-CMAP Analyser (Version v1.5.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21810844
 > https://github.com/jandrushko/mep-cmap-analyser
 
 ---
