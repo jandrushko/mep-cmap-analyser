@@ -12,7 +12,7 @@ import re
 import datetime
 from dataclasses import dataclass, field, asdict
 
-TOOL_VERSION = "1.5.1"
+TOOL_VERSION = "1.6.0"
 
 
 @dataclass

@@ -1,6 +1,6 @@
 # MEP-CMAP Analyser
 
-**Version 1.5.1 | December 2026**  
+**Version 1.6.0 | December 2026**  
 *Authors:* [*Justin W. Andrushko PhD*](https://orcid.org/0000-0003-2258-1689) · [*David A. Cunningham PhD*](https://orcid.org/0000-0003-2246-1548) *(*[*TMS Analysis ToolBox*](https://github.com/CunninghamLab/TMSAnalysisToolBox)*)*  —  *TMSMultiLab*
 
 *Collaborators:* [*Nicholas Holmes PhD*](https://www.birmingham.ac.uk/staff/profiles/sportex/holmes-nick) *·* [*TMSMultiLab*](https://github.com/TMSMultiLab/TMSMultiLab/wiki)
@@ -30,6 +30,34 @@ Every setting, decision, and manual edit is saved in a sidecar JSON so analyses 
 The tool is not limited to any single measure or paradigm. It handles motor evoked potentials (MEPs), compound muscle action potentials (CMAPs), cortical silent periods (cSPs), M-wave recruitment curves, paired-pulse protocols such as SICI and ICF, and any other time-locked EMG response measurable by peak-to-peak amplitude, onset latency, or area under the curve. It operates on continuous recordings, pre-epoched trial stacks, and EMG bursts recorded without stimulation.
 
 ---
+
+## What's New in 1.6.0
+
+**Change a whole study's normalisation without re-running it.** **File ▸ Change
+normalisation across study…** recomputes every normalised group's reference
+with another method (geometric mean, mean, median or plateau mean), chosen for
+each kind of reference the study has (TMS, custom, peripheral nerve), from the
+trials already saved in each recording's results. A study analysed with the
+geometric mean can be given the median as a robustness check, or the plateau
+mean to compare with earlier work, in seconds and without the recordings.
+
+* Every value that depends on the reference is rewritten, and nothing else:
+  `Reference_Type`, `Reference_Value(mV)`, `Reference_N` and the three
+  normalised amplitudes in the trial and selected-column files, the same
+  columns and their means and SDs in both summaries, and the method in the
+  saved session, so a later re-run gives the same values.
+* The change is recorded (when, which groups, from which method to which) in
+  the session and in the trial sidecar, and every file is copied first to
+  `superseded_derivatives/` beside the derivatives folder, with a manifest.
+* A recording is changed only when its saved reference values and normalised
+  amplitudes can first be reproduced from its saved trials. The rest (edited
+  by hand, normalised to another file, averaged mode, or written
+  before 1.5.0) are listed, to be re-run instead.
+* Add-on outputs and Second Level group tables made from the old values are
+  listed when the change finishes, to be run again.
+
+See [Changing a Study's Normalisation](#changing-a-studys-normalisation) for the
+details, including the precision (within 0.0005 mV of a full re-run).
 
 ## What's New in 1.5.1
 
@@ -1440,6 +1468,21 @@ Compensation is skipped for M-wave runs, which are direct muscle responses rathe
 
 Any stimulus type can be designated as a conditioned stimulus and paired with a reference in 1a. Conditioned/reference ratios (e.g. SICI at 2–6 ms ISI, ICF at 10–15 ms ISI) are produced as a standard output column, with multiple reference assignments supported within a single file.
 
+### Changing a Study's Normalisation
+
+**File ▸ Change normalisation across study…** changes how the references of a whole study are summarised (geometric mean, mean, median or plateau mean) without re-running anything. Choose a method for each kind of reference the study has (TMS, custom, peripheral nerve), or keep it as analysed: a study analysed with the geometric mean can be given the median as a robustness check, or the plateau mean to compare with earlier work, in seconds and without the recordings.
+
+Each reference is recomputed from the trials saved in its recording's results by the analysis's own rules, removed and excluded trials left out. Before anything changes, every recording is checked: its saved reference values, and every saved normalised amplitude, must follow from its saved trials. A recording that does not (one edited by hand, normalised to another file on tab 1d, with a reference taken from the full post-stimulus range, analysed in averaged mode, or written before version 1.5.0) is left as it is and listed, to be re-run instead.
+
+In each recording changed, every value that depends on the reference is rewritten and nothing else is touched:
+
+* `trials.csv` and `trials_selected.csv`: `Reference_Type`, `Reference_Value(mV)`, `Reference_N`, `Normalised_PTP`, `Normalised_PTP_per_PreStimRMS` and `Normalised_Adjusted_PTP_QR`
+* `summary.csv` and `summary_with_outliers.csv`: the same reference columns, and the means and SDs of the normalised amplitudes
+* the saved session, whose reference method becomes the new one, so a later re-run gives the same values (an open recording's tab 1a is updated too)
+* a `normalisation_changes` record in the session and in the trial sidecar (`trials.json`): when, which groups, from which method to which
+
+Every file is copied first to `superseded_derivatives/<time>_renormalise/` beside the derivatives folder, never inside it, with a manifest. Amplitudes are saved to the nearest microvolt, so a new reference can differ from a full re-run by up to 0.0005 mV (each normalised amplitude by the same proportion). Add-on outputs of the changed recordings and Second Level group tables are not rewritten: they are listed when the change finishes, to be run again.
+
 ### Outlier Detection and Review
 
 * Z-score flagging on PTP amplitude and RMS with a configurable threshold (default ±1.96)
@@ -1851,7 +1894,7 @@ The optional Rust extension `mep_cmap_io` provides accelerated I/O for the Spike
 
 If you use MEP-CMAP Analyser in published research, please cite:
 
-> Justin W. Andrushko. (2026). jandrushko/mep-cmap-analyser: MEP-CMAP Analyser (Version v1.5.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21810844
+> Justin W. Andrushko. (2026). jandrushko/mep-cmap-analyser: MEP-CMAP Analyser (Version v1.6.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21810844
 > https://github.com/jandrushko/mep-cmap-analyser
 
 ---

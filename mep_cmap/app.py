@@ -94,6 +94,7 @@ from .preferences    import prefs, apply_scaling, accent_button_kw
 from .stage2         import Stage2Mixin
 from .filter_preview import FilterPreviewMixin
 from .reprocess_ui import ReprocessMixin
+from .renormalise_ui import RenormaliseMixin
 
 # Labels for the per-recording selected-column override. Three, not a
 # checkbox: "use the preference" must stay distinguishable from "off for this
@@ -538,7 +539,7 @@ COLUMN_HELP = {
 
 class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                      PreviewDetectionMixin, ConditionsTabMixin,
-                     ReprocessMixin):
+                     ReprocessMixin, RenormaliseMixin):
     def __init__(self, root):
         self.root = root
         # ── State that setup_gui() widgets depend on — must come first ────────
@@ -570,6 +571,11 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         # {group: {"method": "mean"|"median"|"plateau", "tolerance": percent}}
         self.reference_method_map = {}
         self._reference_display = {}
+        # What File > Change normalisation across study did to this
+        # recording's references (renormalise.py). Carried in the session so
+        # a later save keeps the record rather than dropping a key it does not
+        # build.
+        self._normalisation_changes = []
         self.latency_map        = {}
         self.latency_stim_map   = {}
         self.latency_muscle_map = {}
@@ -2284,6 +2290,9 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             label="Re-run study from saved sessions\u2026",
             command=self.reprocess_study)
         file_menu.add_command(
+            label="Change normalisation across study\u2026",
+            command=self.renormalise_study)
+        file_menu.add_command(
             label="Migrate study to BIDS layout\u2026",
             command=self.migrate_study_layout)
         file_menu.add_separator()
@@ -3187,6 +3196,10 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                               if _lst},
             "analyse_channels": sorted(self.analyse_channels),
         }
+        # Only when there is one, so a session that was never changed is
+        # written exactly as before.
+        if getattr(self, "_normalisation_changes", None):
+            session["normalisation_changes"] = list(self._normalisation_changes)
         return session
 
     def session_path(self):
@@ -3725,6 +3738,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             k: dict(v) for k, v in
             (sess.get("reference_method_map") or {}).items()
             if isinstance(v, dict)}
+        self._normalisation_changes = list(sess.get("normalisation_changes") or [])
         self._reference_display=sess.get("reference_display",{})
         _lm = sess.get("latency_map", {})
         self.latency_map = {k: tuple(v) for k, v in _lm.items()} if _lm else {}
@@ -4407,6 +4421,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         self.segments_metadata = {}
         self._chan_segment_meta = {}
         self._outlier_decisions = {}
+        self._normalisation_changes = []
         # Event sources describe one recording's channels and markers, so they
         # cannot carry to another file any more than a channel index can.
         self.event_sources = {}

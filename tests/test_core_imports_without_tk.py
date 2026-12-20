@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 GUI_MODULES = {
     "app", "bidsify_dialog", "bidsify_tab", "conditions_tab",
     "event_source_dialog", "filter_preview", "format_wizard", "inspector",
-    "overlay", "preview", "reprocess_ui", "stage2", "stim_params_dialog",
-    "tk_compat", "tooltips",
+    "overlay", "preview", "renormalise_ui", "reprocess_ui", "stage2",
+    "stim_params_dialog", "tk_compat", "tooltips",
 }
 
 _PROBE = textwrap.dedent("""
