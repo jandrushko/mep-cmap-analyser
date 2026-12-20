@@ -68,6 +68,13 @@ def test_a_historical_changelog_heading_still_works():
 
 # ── a genuinely stale string is still caught ─────────────────────────────────
 
+def test_a_past_release_sub_heading_is_history():
+    """'**Also in 1.5.0**' sits under '## What's New in 1.5.0' and stays true."""
+    assert _versions("**Also in 1.5.0**") == []
+    # only the bold sub-heading: the same words in a sentence are still checked
+    assert _versions("Also in 1.5.0 the tab changed") == ["1.5.0"]
+
+
 def test_a_plain_stale_version_is_not_stripped():
     """The whole point of the gate."""
     assert _versions("MEP-CMAP Analyser 1.4.5") == ["1.4.5"]

@@ -48,6 +48,9 @@ STRIP_NOISE = re.compile(
     # The authoritative version strings (the header line and the citation) are
     # still checked, so nothing real is masked.
     r"|What's New in \d[\d.]*"
+    # Its sub-heading, "**Also in 1.5.0**", under that release's "What's New"
+    # section: as historical as the heading, and it failed the 1.5.1 gate.
+    r"|\*\*Also in \d[\d.]*\*\*"
     # Statements about which versions carried which licence. "Versions 1.3.3
     # and earlier were released under the MIT Licence" is a permanent fact
     # about the past, not a version string that needs bumping -- and rewriting

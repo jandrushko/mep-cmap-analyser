@@ -26,7 +26,7 @@ import pandas as pd
 import pytest
 
 from mep_cmap.pipeline import (LAT_COLS, clean_trace_stats,
-                               clear_stale_figures)
+                               clear_stale_figures, reference_pool)
 from mep_cmap import normalisation as N
 
 COL = {c: i for i, c in enumerate(LAT_COLS)}
@@ -74,6 +74,23 @@ def test_mean_median_and_plateau():
     assert p["method"] == "plateau_mean" and p["n"] == 3
 
 
+def test_geometric_mean():
+    g = N.compute_reference_value(BASELINE, "geomean")
+    assert g["value"] == pytest.approx(np.exp(np.mean(np.log(BASELINE))))
+    assert g["n"] == len(BASELINE) and g["method"] == "geometric_mean"
+    # below the arithmetic mean on a right-skewed sample, and far less moved
+    # by one large trial
+    assert g["value"] < np.mean(BASELINE)
+    big = BASELINE + [1.5]
+    assert (N.compute_reference_value(big, "geomean")["value"] / g["value"]
+            < np.mean(big) / np.mean(BASELINE))
+    # unusable values are dropped first, as for the other methods
+    r = N.compute_reference_value([None, np.nan, 0.0, -1.0, 0.2, 0.8], "geomean")
+    assert r["value"] == pytest.approx(0.4) and r["n"] == 2
+    assert N.REFERENCE_METHOD_LABELS["geomean"] == "Geometric mean"
+    assert N.reference_method_spec({"method": "geomean"}) == ("geomean", 10.0)
+
+
 def test_a_zero_tolerance_plateau_is_a_mean():
     r = N.compute_reference_value(BASELINE, "plateau", 0)
     assert r["method"] == "mean"
@@ -87,10 +104,21 @@ def test_unusable_values_are_dropped_and_none_left_is_said():
 
 
 def test_defaults_follow_the_reference_stim_type():
+    # an M-wave reference is the plateau of a recruitment curve; a TMS or
+    # custom reference is summarised by its geometric mean (1.5.1)
     assert N.default_reference_method("Peripheral nerve") == "plateau"
-    assert N.default_reference_method("TMS") == "mean"
-    assert N.default_reference_method("Custom") == "mean"
-    assert N.default_reference_method(None) == "mean"
+    assert N.default_reference_method("TMS") == "geomean"
+    assert N.default_reference_method("Custom") == "geomean"
+    assert N.default_reference_method(None) == "geomean"
+
+
+def test_a_saved_row_keeps_its_method_whatever_the_default():
+    # a session saved in 1.5.0 stored "mean" for its TMS rows; a session saved
+    # before 1.5.0 stored nothing, which runs as the plateau rule
+    (row,) = _run(method_map={"T": {"method": "mean", "tolerance": 10}})
+    assert row[COL["Reference_Value(mV)"]] == round(np.mean(BASELINE), 4)
+    (row,) = _run()
+    assert row[COL["Reference_Value(mV)"]] == round(np.mean([0.30, 0.31, 0.32]), 4)
 
 
 def test_a_spec_reads_safely():
@@ -152,9 +180,38 @@ def test_normalised_per_rms_agrees_with_per_rms_over_reference():
     assert ref == round(np.mean(BASELINE), 4)
 
 
+def _pool_row(stim, ptp, decision, seg):
+    r = _row(stim, ptp)
+    r[COL["Outlier_Decision"]] = decision
+    r[COL["File"]] = "f"
+    r[COL["Segment"]] = seg
+    return r
+
+
 def test_the_pipeline_pool_leaves_out_removed_and_excluded_trials():
+    # The case that found it, from a real study: the largest test-pulse MEP
+    # was removed in outlier review and, alone within 10% of the peak, set the
+    # plateau reference by itself (4.23 mV, n 1) where the kept trials give
+    # 3.31 mV (n 3). Up to 1.4.16 the pool took every trial.
+    kept = [3.43, 3.33, 3.18, 3.07, 2.96]
+    rows = ([_pool_row("B", v, "Not flagged", i) for i, v in enumerate(kept)]
+            + [_pool_row("B", 4.23, "Removed", 10),
+               _pool_row("B", 9.99, "Excluded", 11),
+               _pool_row("B", 2.50, "Kept", 12),
+               _pool_row("C", 1.00, "Not flagged", 13)])
+    full = {("f", "B", 10): 4.5, ("f", "B", 0): 3.6}
+    win, fullp = reference_pool(rows, COL, lambda r: r[COL["StimType"]], full)
+    assert win["B"] == kept + [2.50]          # Kept is in, Removed/Excluded out
+    assert win["C"] == [1.00]
+    assert fullp == {"B": [3.6]}              # the removed trial's full PTP too
+    r = N.compute_reference_value(win["B"], "plateau", 10)
+    assert r["value"] == pytest.approx(np.mean([3.43, 3.33, 3.18]))
+    assert r["n"] == 3
+
+
+def test_the_pipeline_uses_the_pool_and_the_chosen_methods():
     src = (PKG / "pipeline.py").read_text(encoding="utf-8")
-    assert "if _row[_ri_dec] in EXCLUDED_DECISIONS:" in src
+    assert "reference_pool(\n            latency_manual" in src.replace("\r\n", "\n")
     assert "method_map=cfg.reference_method_map" in src
     assert "label_map=cfg.custom_labels" in src
 

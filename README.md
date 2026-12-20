@@ -1,6 +1,6 @@
 # MEP-CMAP Analyser
 
-**Version 1.5.0 | December 2026**  
+**Version 1.5.1 | December 2026**  
 *Authors:* [*Justin W. Andrushko PhD*](https://orcid.org/0000-0003-2258-1689) · [*David A. Cunningham PhD*](https://orcid.org/0000-0003-2246-1548) *(*[*TMS Analysis ToolBox*](https://github.com/CunninghamLab/TMSAnalysisToolBox)*)*  —  *TMSMultiLab*
 
 *Collaborators:* [*Nicholas Holmes PhD*](https://www.birmingham.ac.uk/staff/profiles/sportex/holmes-nick) *·* [*TMSMultiLab*](https://github.com/TMSMultiLab/TMSMultiLab/wiki)
@@ -28,6 +28,35 @@ MEP-CMAP Analyser is a GUI pipeline for EMG data collected with transcranial mag
 Every setting, decision, and manual edit is saved in a sidecar JSON so analyses are fully reproducible and can be re-run or audited at any time.
 
 The tool is not limited to any single measure or paradigm. It handles motor evoked potentials (MEPs), compound muscle action potentials (CMAPs), cortical silent periods (cSPs), M-wave recruitment curves, paired-pulse protocols such as SICI and ICF, and any other time-locked EMG response measurable by peak-to-peak amplitude, onset latency, or area under the curve. It operates on continuous recordings, pre-epoched trial stacks, and EMG bursts recorded without stimulation.
+
+---
+
+## What's New in 1.5.1
+
+**Geometric mean reference, and the default for a TMS reference.** The
+*Reference value* choice on tab 1a and tab 1d gains *Geometric mean*, and a new
+tab 1a row whose reference is a TMS or custom stimulus type now starts on it
+(previously the mean). MEP amplitudes are right-skewed and vary several-fold from
+trial to trial, so one large MEP moves the geometric mean far less than the
+mean, and a ratio of geometric means treats inhibition and facilitation of the
+same size alike (0.5 and 2.0 are equally far from 1). If you summarise the
+normalised trials, use their geometric mean too. A peripheral-nerve reference
+still starts on the plateau mean, where Mmax is the plateau of the recruitment
+curve, and tab 1d still starts on the plateau mean. `Reference_Type` reads, for
+example, `geometric_mean of Baseline (+)`.
+
+Nothing already saved changes: a row keeps the method saved with it, and a
+session saved before 1.5.0 keeps the plateau rule, so re-running a saved
+session reproduces its results. Only new rows take the new default.
+
+* The removed-trial fix (see What's New in 1.5.0) is now tested on what it
+  does rather than on the source text. The reference pool is built by one function,
+  `pipeline.reference_pool`, and the test is the case that found the fault: a
+  trial removed in outlier review that, alone within 10% of the peak, set the
+  plateau reference by itself (4.23 mV, n 1, where the kept trials give
+  3.31 mV, n 3). Outputs are unchanged. Normalised values made
+  with versions 1.4.16 and earlier from a recording with removed or excluded
+  trials should be re-run, as What's New in 1.5.0 below says.
 
 ---
 
@@ -1640,7 +1669,7 @@ excitability-compensation block when that option is run.
 |`PreStimRMS`, `PreStimPTP`, `PTP_per_PreStimRMS`, `Z_PreStimRMS`|Pre-stimulus baseline EMG: RMS, peak-to-peak, PTP-per-RMS, and standardised RMS|
 |`Z_PTP_Within`, `Z_PTP_Pooled`|PTP z-scores within each condition and pooled across conditions|
 |`PTP_Detrended_WithinCond(mV)` + `_Z`, `PTP_Detrended_Session(mV)` + `_Z`|Amplitude detrended within condition and across the whole session (fatigue / potentiation), each with its z-score|
-|`Reference_Type`, `Reference_Value(mV)`, `Reference_N`, `Normalised_PTP`, `Normalised_PTP_per_PreStimRMS`|Reference normalisation: how the reference was summarised and which reference (e.g. `mean of Baseline (+)`), its value (mean, median or plateau mean) and the trials it used, and the normalised amplitudes. `Reference_Value(mV)` was `Reference_Mean(mV)` before 1.5.0|
+|`Reference_Type`, `Reference_Value(mV)`, `Reference_N`, `Normalised_PTP`, `Normalised_PTP_per_PreStimRMS`|Reference normalisation: how the reference was summarised and which reference (e.g. `mean of Baseline (+)`), its value (geometric mean, mean, median or plateau mean) and the trials it used, and the normalised amplitudes. `Reference_Value(mV)` was `Reference_Mean(mV)` before 1.5.0|
 |`Adjusted_PTP_QR(mV)`, `Normalised_Adjusted_PTP_QR`|**Excitability-compensated PTP** — adjusted for spinal motoneurone excitability by quantile regression on pre-stimulus EMG (Carson, 2026 [9]), raw and reference-normalised|
 |`EMGComp_Method`, `EMGComp_N`, `EMGComp_Slope`, `EMGComp_Intercept`, `EMGComp_InterceptWeight`, `EMGComp_Adjustment(mV)`, `EMGComp_PseudoR2`, `EMGComp_Rho_Post`|Excitability-compensation fit: method / status, N, regression coefficients and intercept weighting, per-trial adjustment, and diagnostics (pseudo-R² and residual PTP–EMG correlation)|
 |`Outlier_Decision`, `Manual_Note`|Review outcome (`Not flagged` or your include / exclude decision) and free-text annotation|
@@ -1822,7 +1851,7 @@ The optional Rust extension `mep_cmap_io` provides accelerated I/O for the Spike
 
 If you use MEP-CMAP Analyser in published research, please cite:
 
-> Justin W. Andrushko. (2026). jandrushko/mep-cmap-analyser: MEP-CMAP Analyser (Version v1.5.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21810844
+> Justin W. Andrushko. (2026). jandrushko/mep-cmap-analyser: MEP-CMAP Analyser (Version v1.5.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21810844
 > https://github.com/jandrushko/mep-cmap-analyser
 
 ---

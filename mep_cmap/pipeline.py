@@ -746,6 +746,41 @@ def group_key_for(cfg: PipelineConfig, stim_type, condition) -> str:
     return stim
 
 
+def reference_pool(rows, col_idx: dict, key_of, full_ptp_by_trial=None):
+    """The normalisation reference pool: the trials the results keep.
+
+    Returns ``(window_ptps, full_ptps)``, each ``{group_key: [ptp, ...]}``:
+    the windowed PTP of every row, and the full post-stimulus PTP where
+    ``full_ptp_by_trial`` has it (keyed ``(file, group_key, segment)``), which
+    stands in for an M-wave that falls before the PTP window.
+
+    A trial removed in outlier review or excluded in the Data Inspector
+    (Outlier_Decision in EXCLUDED_DECISIONS) is left out, as it is left out of
+    every summary. Up to 1.4.16 it was not, and with the plateau rule a single
+    large removed trial could set the reference on its own.
+    """
+    full_ptp_by_trial = full_ptp_by_trial or {}
+    ri_dec, ri_ptp = col_idx["Outlier_Decision"], col_idx["PTP(mV)"]
+    ri_file, ri_seg = col_idx["File"], col_idx["Segment"]
+    window_ptps: dict = {}
+    full_ptps: dict = {}
+    for row in rows:
+        if row[ri_dec] in EXCLUDED_DECISIONS:
+            continue
+        st = key_of(row)
+        try:
+            window_ptps.setdefault(st, []).append(float(row[ri_ptp]))
+        except (TypeError, ValueError):
+            pass
+        try:
+            fv = full_ptp_by_trial.get((row[ri_file], st, int(row[ri_seg])))
+        except (TypeError, ValueError):
+            fv = None
+        if fv is not None:
+            full_ptps.setdefault(st, []).append(fv)
+    return window_ptps, full_ptps
+
+
 def resolve_window(cfg: PipelineConfig, stim_type: str):
     """This stimulus type's (pre_ms, post_ms), falling back to the file-wide pair.
 
@@ -4248,14 +4283,8 @@ def run_pipeline(input_path,
     # ── Stage 9b: Apply normalisation (Mmax / paired-pulse ratios) ─────────
     if cfg.reference_map:
         _col_idx  = {c: i for i, c in enumerate(LAT_COLS)}
-        _stim_ptps: dict = {}
-        _full_ptps_by_key: dict = {}
         _ri_st   = _col_idx["StimType"]
         _ri_cnd  = _col_idx["Condition"]
-        _ri_ptp  = _col_idx["PTP(mV)"]
-        _ri_file = _col_idx["File"]
-        _ri_seg  = _col_idx["Segment"]
-        _ri_dec  = _col_idx["Outlier_Decision"]
 
         # Rows carry StimType and Condition apart; tab 1a's reference_map and
         # full_ptp_by_trial are keyed by the group (B·haptic). Every lookup
@@ -4265,24 +4294,11 @@ def run_pipeline(input_path,
         def _row_key(row):
             return group_key_for(cfg, row[_ri_st], row[_ri_cnd])
 
-        # The reference pool is the trials the results keep. A trial removed
+        # The reference pool is the trials the results keep: a trial removed
         # in outlier review or excluded in the Data Inspector is left out of
-        # every summary, and was still setting the reference: with the
-        # plateau rule, a single large excluded trial could set the peak.
-        for _row in latency_manual:
-            if _row[_ri_dec] in EXCLUDED_DECISIONS:
-                continue
-            _st  = _row_key(_row)
-            _ptp = _row[_ri_ptp]
-            try:    _stim_ptps.setdefault(_st, []).append(float(_ptp))
-            except (TypeError, ValueError): pass
-            try:
-                _fv = full_ptp_by_trial.get(
-                    (_row[_ri_file], _st, int(_row[_ri_seg])))
-            except (TypeError, ValueError):
-                _fv = None
-            if _fv is not None:
-                _full_ptps_by_key.setdefault(_st, []).append(_fv)
+        # every summary and of the reference (reference_pool).
+        _stim_ptps, _full_ptps_by_key = reference_pool(
+            latency_manual, _col_idx, _row_key, full_ptp_by_trial)
         # For each reference condition, prefer window PTP if it has positive
         # values; otherwise fall back to full-range PTP (catches M-wave which
         # occurs before the 10-50ms PTP analysis window).

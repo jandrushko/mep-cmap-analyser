@@ -123,8 +123,8 @@ app = BUNDLE(
     info_plist={
         'CFBundleName':              'MEP-CMAP Analyser',
         'CFBundleDisplayName':       'MEP-CMAP Analyser',
-        'CFBundleVersion':           '1.5.0',
-        'CFBundleShortVersionString':'1.5.0',
+        'CFBundleVersion':           '1.5.1',
+        'CFBundleShortVersionString':'1.5.1',
         'NSHighResolutionCapable':   True,
         'NSRequiresAquaSystemAppearance': False,  # supports dark mode
     },

@@ -123,12 +123,20 @@ def compute_mmax(
 # an M-wave recruitment curve and wrong for a TMS test pulse: on a variable MEP
 # baseline it averages only the trials within 10% of the largest one, so the
 # denominator was the top fifth of the baseline rather than the baseline.
+#
+# MEP amplitudes are right-skewed (close to log-normal) and vary several-fold
+# from trial to trial, so the geometric mean is the natural summary of a TMS
+# reference: a single large MEP moves it far less than the arithmetic mean,
+# and a ratio of geometric means treats inhibition and facilitation of the
+# same size alike (0.5 and 2.0 are equally far from 1). It is the default for
+# a TMS or custom reference from 1.5.1.
 
 #: The choices, in the order the interfaces list them.
-REFERENCE_METHODS = ("mean", "median", "plateau")
+REFERENCE_METHODS = ("geomean", "mean", "median", "plateau")
 
 #: What the interfaces show for each choice.
 REFERENCE_METHOD_LABELS = {
+    "geomean": "Geometric mean",
     "mean": "Mean",
     "median": "Median",
     "plateau": "Plateau mean",
@@ -143,11 +151,13 @@ def default_reference_method(stim_kind) -> str:
 
     A peripheral-nerve reference is an M-wave, where Mmax is the plateau of a
     recruitment curve; anything else (a TMS test pulse, a custom type) is a
-    sample of one condition, which is summarised by its mean.
+    sample of one condition, which is summarised by its geometric mean (the
+    mean up to 1.5.0). Only a new row takes the default: a saved row keeps the
+    method saved with it.
     """
     return ("plateau"
             if str(stim_kind or "").strip().lower().startswith("peripheral")
-            else "mean")
+            else "geomean")
 
 
 def reference_method_spec(spec, fallback_tolerance_pct=None):
@@ -179,9 +189,9 @@ def compute_reference_value(values, method: str = "plateau",
     """Summarise a reference condition's amplitudes.
 
     Returns ``{"value", "n", "method", "peak"}`` where ``method`` is the tag
-    written to Reference_Type: ``mean``, ``median``, ``plateau_mean`` or
-    ``peak`` (the plateau rule's fallback when only one trial is near the
-    peak). Values that are missing, non-finite or not above zero are dropped
+    written to Reference_Type: ``geometric_mean``, ``mean``, ``median``,
+    ``plateau_mean`` or ``peak`` (the plateau rule's fallback when only one
+    trial is near the peak). Values that are missing, non-finite or not above zero are dropped
     first, as they always were.
 
     A plateau tolerance of 0 is a simple mean, as it was when the global
@@ -197,6 +207,9 @@ def compute_reference_value(values, method: str = "plateau",
     if method == "median":
         return dict(value=float(np.median(vals)), n=int(vals.size),
                     method="median", peak=peak)
+    if method == "geomean":
+        return dict(value=float(np.exp(np.mean(np.log(vals)))),
+                    n=int(vals.size), method="geometric_mean", peak=peak)
     if method == "mean" or (method == "plateau" and not tolerance_pct):
         return dict(value=float(np.mean(vals)), n=int(vals.size),
                     method="mean", peak=peak)
@@ -237,8 +250,9 @@ def apply_normalisation(
     For each stim type with a reference designation, computes:
         Normalised_PTP = trial PTP / reference value
 
-    The reference value is the mean, the median or the plateau mean of the
-    reference's trials, chosen per normalised group in ``method_map``. A
+    The reference value is the geometric mean, the mean, the median or the
+    plateau mean of the reference's trials, chosen per normalised group in
+    ``method_map``. A
     group with no entry there uses the plateau rule at ``plateau_tolerance``,
     which is what every session saved before the choice existed was run
     with, so a re-run reproduces its results.
@@ -259,8 +273,8 @@ def apply_normalisation(
                       B·haptic, so the caller passes the rule that rebuilds the
                       key (pipeline.group_key_for); without it every
                       condition-split row was skipped and left blank.
-    method_map      : {group_key: {"method": "mean"|"median"|"plateau",
-                      "tolerance": percent}}
+    method_map      : {group_key: {"method": "geomean"|"mean"|"median"|
+                      "plateau", "tolerance": percent}}
     label_map       : {group_key: label}, for naming the reference in
                       Reference_Type
 
@@ -791,8 +805,8 @@ def apply_normalisation_pair(main_csv: str, ref_csv: str,
         corresponding ref stim type trials from ref_csv.
         A ref_stim_type of None means skip that main stim type.
     plateau_tol : fraction of the peak for the plateau rule.
-    method : "mean", "median" or "plateau". None is the plateau rule, which
-        is what this tab did before the choice existed.
+    method : "geomean", "mean", "median" or "plateau". None is the plateau
+        rule, which is what this tab did before the choice existed.
 
     The reference pool is the reference's trials not marked Removed or
     Excluded.

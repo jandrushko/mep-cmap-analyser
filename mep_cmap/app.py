@@ -485,8 +485,13 @@ COLUMN_HELP = {
     "Reference value": (
         "How the reference chosen in 'Normalise to' is summarised before "
         "each trial is divided by it.\n\n"
-        "Mean: the mean of the reference's trials. Right for a test pulse or "
-        "baseline block, and what a manual check would use.\n"
+        "Geometric mean: the mean of the trials on a log scale. Right for a "
+        "TMS test pulse or baseline block, whose MEPs are right-skewed and "
+        "vary several-fold from trial to trial: one large MEP moves it far "
+        "less than the mean. Summarise the normalised trials by their "
+        "geometric mean too.\n"
+        "Mean: the mean of the reference's trials, what a manual check would "
+        "use.\n"
         "Median: the median of those trials, less swayed by a few large "
         "responses.\n"
         "Plateau mean: the mean of the trials within the tolerance (%) of the "
@@ -494,8 +499,9 @@ COLUMN_HELP = {
         "recruitment curve, where Mmax is the plateau.\n\n"
         "Trials removed in outlier review or excluded in the Data Inspector "
         "are left out. A new row starts on Plateau mean for a peripheral "
-        "nerve reference and Mean otherwise; sessions saved before this "
-        "choice existed keep the plateau rule they were run with."
+        "nerve reference and Geometric mean otherwise (Mean up to 1.5.0). A "
+        "saved row keeps the method saved with it, and sessions saved before "
+        "this choice existed keep the plateau rule they were run with."
     ),
     "Stim type": (
         "What delivered this stimulus. It selects which set of latency "
@@ -5158,7 +5164,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         tk.Label(tol_row, text="Reference value:").pack(side="left")
         self._norm1c_method = tk.StringVar(
             value=REFERENCE_METHOD_LABELS["plateau"])
-        ttk.Combobox(tol_row, textvariable=self._norm1c_method, width=13,
+        ttk.Combobox(tol_row, textvariable=self._norm1c_method, width=15,
                      state="readonly",
                      values=[REFERENCE_METHOD_LABELS[m]
                              for m in REFERENCE_METHODS])\
@@ -9288,7 +9294,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             _rm_cell.grid(row=r, column=9, padx=4, sticky="w")
             v_meth = tk.StringVar(value=REFERENCE_METHOD_LABELS.get(_spec[0], ""))
             meth_cb = ttk.Combobox(
-                _rm_cell, textvariable=v_meth, width=12, state="readonly",
+                _rm_cell, textvariable=v_meth, width=15, state="readonly",
                 values=[REFERENCE_METHOD_LABELS[m] for m in REFERENCE_METHODS])
             meth_cb.pack(side="left")
             v_plat = tk.DoubleVar(value=_spec[1])

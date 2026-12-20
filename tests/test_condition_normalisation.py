@@ -158,4 +158,6 @@ def test_pipeline_uses_the_group_key_in_both_stages():
     assert ("for _rows, _log in ((latency_manual, log_callback),\n"
             "                            (latency_auto, lambda _: None)):"
             in src.replace("\r\n", "\n"))
-    assert "_st  = _row_key(_row)" in src
+    # the reference pool is keyed by the same group key (reference_pool)
+    assert ("reference_pool(\n            latency_manual, _col_idx, _row_key, "
+            "full_ptp_by_trial)" in src.replace("\r\n", "\n"))
