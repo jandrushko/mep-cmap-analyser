@@ -42,8 +42,10 @@ def rules(new, today, month_year):
 
         ("zenodo.json", "version",
          rf'("version":\s*")({V})(")', rf'\g<1>{new}\g<3>'),
-        ("zenodo.json", "changelog heading",
-         rf'(Changes in version )({V})', rf'\g<1>{new}'),
+        # Not the changelog's "Changes in version X" headings: the description
+        # keeps one per release, and renaming them all to the new version made
+        # every past release's changes claim to be this one's. The new entry
+        # is written by hand, and check_release.py fails until it is there.
 
         ("MEP_CMAP_Windows.spec", "bundle name (appears twice)",
          rf"(name='MEP-CMAP Analyser v)({V})(')", rf'\g<1>{new}\g<3>'),
@@ -113,8 +115,9 @@ def main():
     print(f"\nWrote {len(edits)} file(s).")
 
     print("\nStill needs a human:")
-    print("  - zenodo.json: the changelog body still describes the previous")
-    print("    release. Rewrite it, including any reprocess warning.")
+    print(f"  - zenodo.json: add a 'Changes in version {new}' entry above the")
+    print("    previous release's, including any reprocess warning.")
+    print("    check_release.py fails until it is there.")
     print("  - README.md: the point-releases sentence needs its text updated,")
     print("    not just the version number.")
     print("  - CITATION.cff / README: the version-specific DOI can only be set")

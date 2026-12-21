@@ -115,6 +115,49 @@ def test_a_version_at_the_end_of_a_sentence_is_invisible_to_the_gate():
 
 # ── the repo as it stands ────────────────────────────────────────────────────
 
+def _bump_rules():
+    spec = importlib.util.spec_from_file_location(
+        "bump_version", ROOT / "bump_version.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.rules("9.9.9", "2099-01-01", "January 2099")
+
+
+def _bumped(name, text):
+    import re
+    for fname, _what, pat, repl in _bump_rules():
+        if fname == name:
+            text = re.sub(pat, repl, text, flags=re.M)
+    return text
+
+
+def test_a_bump_leaves_past_zenodo_changelog_headings_alone():
+    """
+    zenodo.json keeps one "Changes in version X" entry per release. The bump
+    once renamed every one of them to the new version, so each past release's
+    changes claimed to be the new one's until they were put back by hand.
+    """
+    text = (ROOT / "zenodo.json").read_text(encoding="utf-8")
+    import re
+    heads = re.findall(r"Changes in version \d+\.\d+\.\d+", text)
+    assert len(heads) > 1
+    out = _bumped("zenodo.json", text)
+    assert re.findall(r"Changes in version \d+\.\d+\.\d+", out) == heads
+    assert '"version": "9.9.9"' in out
+
+
+def test_the_gate_fails_until_the_new_zenodo_entry_is_written():
+    """
+    After a bump the description still names only past releases; the gate
+    must say so rather than pass on a changelog with no entry for this one.
+    """
+    import json
+    text = _bumped("zenodo.json",
+                   (ROOT / "zenodo.json").read_text(encoding="utf-8"))
+    line = json.dumps(json.loads(text)["description"])
+    assert "9.9.9" not in _versions(line)
+
+
 def test_the_release_gate_passes_on_this_repo():
     """
     This is what release.yml runs before publishing binaries and uploading to
