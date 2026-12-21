@@ -1,6 +1,6 @@
 # MEP-CMAP Analyser
 
-**Version 1.6.0 | December 2026**  
+**Version 1.7.0 | December 2026**  
 *Authors:* [*Justin W. Andrushko PhD*](https://orcid.org/0000-0003-2258-1689) · [*David A. Cunningham PhD*](https://orcid.org/0000-0003-2246-1548) *(*[*TMS Analysis ToolBox*](https://github.com/CunninghamLab/TMSAnalysisToolBox)*)*  —  *TMSMultiLab*
 
 *Collaborators:* [*Nicholas Holmes PhD*](https://www.birmingham.ac.uk/staff/profiles/sportex/holmes-nick) *·* [*TMSMultiLab*](https://github.com/TMSMultiLab/TMSMultiLab/wiki)
@@ -30,6 +30,55 @@ Every setting, decision, and manual edit is saved in a sidecar JSON so analyses 
 The tool is not limited to any single measure or paradigm. It handles motor evoked potentials (MEPs), compound muscle action potentials (CMAPs), cortical silent periods (cSPs), M-wave recruitment curves, paired-pulse protocols such as SICI and ICF, and any other time-locked EMG response measurable by peak-to-peak amplitude, onset latency, or area under the curve. It operates on continuous recordings, pre-epoched trial stacks, and EMG bursts recorded without stimulation.
 
 ---
+
+## What's New in 1.7.0
+
+**Bring a whole study up to date.** **File ▸ Bring study up to date…** re-runs
+the recordings whose outputs are behind (made by an older version of the
+analyser or its detector, missing columns the current version writes, or made
+with settings you now want across the study) from their saved sessions. Tick
+the setting groups to impose (filtering, amplitude window, onset detection,
+silent period detection, outlier threshold) and the dialogue says how many
+recordings use other values, and which. Automatic markers are detected again,
+markers placed by hand are kept (a hand-placed peak follows a filter change
+within 8 samples), saved outlier decisions are replayed, and every file is
+copied to `superseded_derivatives/` first. See
+[Bringing a Study Up to Date](#bringing-a-study-up-to-date).
+
+* **Study re-runs use each recording's own onset methods.** Which detectors
+  the methods median takes is a preference, so a re-run followed whatever the
+  computer running it was set to. A study re-run now uses the members named in
+  each recording's analysis record, and the log says where they differ from
+  your preferences.
+* **A session and its outputs share one name.** A recording with a BIDS name
+  ending `_emg`, as BIDS-ify writes, had its session saved as
+  `…_session.json` and its outputs as `…_emg_trials.csv`, so a study re-run
+  found no earlier results to compare with and wrote a second set beside them.
+  New sessions are named like their outputs; existing sessions keep their
+  names, and their outputs are found under either. See
+  [Session Persistence and Reproducibility](#session-persistence-and-reproducibility).
+* **Archiving superseded outputs no longer takes current results.** It
+  mistook every per-channel output (`…_channel-<name>`) of a recording analysed
+  on several channels, and the outputs of a session named by the old rule, for
+  leftovers, and moved current results aside after a study re-run. Nothing was
+  deleted: the files were moved to `superseded_derivatives/`. **If you
+  archived superseded outputs of a study with multi-channel recordings before
+  1.7.0, check that each recording's results are still in its derivatives
+  folder, and copy any that are missing back from `superseded_derivatives/`.**
+* `AUC(mV*s)` and `Adjusted_PTP_QR(mV)` are written to six decimals, so the
+  same analysis gives the same file on every computer. A detrended z-score is
+  now blank with fewer than three trials, where it had been rounding error
+  divided by rounding error.
+
+**The browser edition** ([jandrushko.github.io/mep-cmap-web](https://jandrushko.github.io/mep-cmap-web/))
+now does what the desktop does, on the same analysis code, apart from two
+things it cannot do safely: adding recordings from outside the raw data folder,
+and BIDS-ify's *Move originals*. New there: the four whole-study tools, the
+Study Metadata dialogue, separate raw data and derivatives folders, BIDS-ify's
+output folder, queue refresh and order, condition-average underlays and your
+own add-ons folder.
+
+Onset detection is unchanged, so the detector version stays `2026-modular-v6`.
 
 ## What's New in 1.6.0
 
@@ -1468,6 +1517,25 @@ Compensation is skipped for M-wave runs, which are direct muscle responses rathe
 
 Any stimulus type can be designated as a conditioned stimulus and paired with a reference in 1a. Conditioned/reference ratios (e.g. SICI at 2–6 ms ISI, ICF at 10–15 ms ISI) are produced as a standard output column, with multiple reference assignments supported within a single file.
 
+### Bringing a Study Up to Date
+
+**File ▸ Bring study up to date…** re-runs a study's recordings from their saved sessions when their outputs are behind: made by an older version of the analyser or of its detector, missing columns the current version writes, or made with settings you now want changed across the whole study. It is the study re-run (**File ▸ Re-run study from saved sessions…**) with three additions.
+
+**Settings for every recording.** Set the filtering, amplitude window, onset detection, silent period detection or outlier threshold in the main window as you want them, then tick the groups to impose. For each group the dialogue says how many recordings use different values and what those values are; unticked groups keep each recording's own. The pre-stimulus window for analysis is not offered, because every saved marker position is counted from it, and the per-stimulus-type setup on tab 1a stays with each recording.
+
+**Markers.** A saved marker is a sample position, and a re-run reuses it as it stands. When something that could move a marker has changed (any of those groups but the outlier threshold, or a newer detector):
+
+* automatic markers are dropped and detected again on the new signal, as the Data Inspector does when the detector changes;
+* markers you placed by hand are kept. When the filtering changed, a hand-placed peak-to-peak marker moves to the extreme of the new signal within 8 samples, the reach the Inspector snaps within, so a filter that shifts a peak by a sample or two does not leave the amplitude read beside it. A marker whose new extreme sits at the edge of that reach is reported for review.
+
+Markers the analysis reads in pairs (both peaks, both ends of the silent period, both AUC bounds) are kept together when either was placed by hand.
+
+**Outlier decisions.** Saved decisions are replayed. A trial newly flagged, after a lower threshold for example, that has no saved decision is kept for now and left undecided in the session, and the recording is marked for review instead of the run stopping.
+
+**Onset methods.** Which detectors the methods median takes (Preferences ▸ Detection) is a preference, not part of the session, so a re-run would otherwise follow whatever the computer running it is set to. A study re-run, this one or **Re-run study from saved sessions…**, uses the members each recording's analysis record (`_reporting.json`) names, and the log says so where they differ from your preferences. Ticking **Onset detection** imposes your preference as it is now, and the dialogue counts the recordings analysed with other members. Outputs with no analysis record use the preference, as before.
+
+Before a recording is re-run, its results tables and session are copied to `superseded_derivatives/<time>_update/` beside the derivatives folder. Its session gains a `processing_updates` entry: from which version to which, the settings changed, how many trials had markers re-detected, how many hand-placed peaks moved and how many trials await an outlier decision. The run writes `study_update_<time>.csv` with the same, one row per recording, beside the usual change report, and a recording whose values moved or that needs a decision is marked for review in the queue.
+
 ### Changing a Study's Normalisation
 
 **File ▸ Change normalisation across study…** changes how the references of a whole study are summarised (geometric mean, mean, median or plateau mean) without re-running anything. Choose a method for each kind of reference the study has (TMS, custom, peripheral nerve), or keep it as analysed: a study analysed with the geometric mean can be given the median as a robustness check, or the plateau mean to compare with earlier work, in seconds and without the recordings.
@@ -1532,6 +1600,8 @@ Conditions assigned in the **Conditions** tab are carried through. Where a condi
 ### Session Persistence and Reproducibility
 
 Every setting the user touches — filter parameters, time windows, onset method, latency maps, cSP thresholds, normalisation references, Inspector edits, outlier decisions, analysis options — is saved in a per-file session JSON alongside the derivatives. Reloading restores the exact state; changing a setting and re-running produces a clean new result without losing manual review work. File paths in session JSONs are stored relative to the study root for portability across machines and cloud sync.
+
+**Session and output names.** A session is named like the recording's outputs: `sub-01_ses-01_task-tms_emg_session.json` beside `sub-01_ses-01_task-tms_emg_trials.csv`. In versions before 1.7.0 the two followed different rules and could disagree: a BIDS file name ending `_emg` (as BIDS-ify writes) gave `sub-01_ses-01_task-tms_session.json` beside `sub-01_ses-01_task-tms_emg_trials.csv`, and non-BIDS names often disagreed too. A session saved then keeps its name. The study tools (re-run, Bring study up to date, Change normalisation across study, archiving superseded outputs and the layout migration) find its outputs under either name, and a re-run writes them back under the name they already have, so it compares with them and replaces them rather than writing a second set beside them. Where a recording has outputs under both names, the newer set is the current one and archiving moves the other aside.
 
 ### Dataset Queue
 
@@ -1704,14 +1774,14 @@ excitability-compensation block when that option is run.
 |`Segment`, `Segment_Overall`|Trial index within the condition, and chronological index across all conditions|
 |`Stim_Time(s)`, `Time_Since_Last_Stim(s)`|Absolute stimulus time and inter-stimulus interval|
 |`Limb`|Limb identifier (from filename or entered)|
-|`PTP(mV)`, `MEP_RMS(mV)`, `Latency(ms)`, `AUC(mV*s)`|Core response: peak-to-peak amplitude, RMS over the same window, onset latency (`Not Marked` when unresolved), and area under the rectified EMG. `MEP_RMS(mV)` is a window statistic, so a manual peak-marker adjustment in the Inspector changes `PTP(mV)` but not the RMS|
+|`PTP(mV)`, `MEP_RMS(mV)`, `Latency(ms)`, `AUC(mV*s)`|Core response: peak-to-peak amplitude, RMS over the same window, onset latency (`Not Marked` when unresolved), and area under the rectified EMG (to six decimals, as is `Adjusted_PTP_QR(mV)`). `MEP_RMS(mV)` is a window statistic, so a manual peak-marker adjustment in the Inspector changes `PTP(mV)` but not the RMS|
 |`Measure`|Optional auxiliary / manual measurement (blank unless used)|
 |`cSP_Duration(ms)`, `cSP_MEP_Offset(ms)`, `cSP_EMG_Return(ms)`, `cSP_MEP_Ratio(ms/mV)`|Silent-period duration (`Not Marked` when absent), stimulus→cSP-start, stimulus→EMG-return, and cSP ÷ PTP ratio (Orth & Rothwell, 2004 [5])|
 |`MEP_Offset(ms)`, `MEP_Duration(ms)`, `MEP_Offset_Source`|End of the evoked response, its duration from onset, and which rule produced the offset (`manual` / `reviewed` / `csp_start` / `envelope` / `none`). Where a silent period is detected, `MEP_Offset(ms)` and `cSP_MEP_Offset(ms)` carry the same value by design — they are the same physical event|
 |`Onset_MethodsMedian(ms)`, `Onset_Disagreement(ms)`, `Onset_IQR(ms)`, `Onset_Methods_N`|Populated only when *Compare methods on every trial* is enabled: the median across onset detection methods, the max–min spread, the interquartile range (robust to one stray method), and how many methods found an onset. High disagreement flags a trial for review; it does not mean the reported onset is wrong|
 |`PreStimRMS`, `PreStimPTP`, `PTP_per_PreStimRMS`, `Z_PreStimRMS`|Pre-stimulus baseline EMG: RMS, peak-to-peak, PTP-per-RMS, and standardised RMS|
 |`Z_PTP_Within`, `Z_PTP_Pooled`|PTP z-scores within each condition and pooled across conditions|
-|`PTP_Detrended_WithinCond(mV)` + `_Z`, `PTP_Detrended_Session(mV)` + `_Z`|Amplitude detrended within condition and across the whole session (fatigue / potentiation), each with its z-score|
+|`PTP_Detrended_WithinCond(mV)` + `_Z`, `PTP_Detrended_Session(mV)` + `_Z`|Amplitude detrended within condition and across the whole session (fatigue / potentiation), each with its z-score. The z-score is blank with fewer than three trials, where a line through the trials leaves no residual to scale by|
 |`Reference_Type`, `Reference_Value(mV)`, `Reference_N`, `Normalised_PTP`, `Normalised_PTP_per_PreStimRMS`|Reference normalisation: how the reference was summarised and which reference (e.g. `mean of Baseline (+)`), its value (geometric mean, mean, median or plateau mean) and the trials it used, and the normalised amplitudes. `Reference_Value(mV)` was `Reference_Mean(mV)` before 1.5.0|
 |`Adjusted_PTP_QR(mV)`, `Normalised_Adjusted_PTP_QR`|**Excitability-compensated PTP** — adjusted for spinal motoneurone excitability by quantile regression on pre-stimulus EMG (Carson, 2026 [9]), raw and reference-normalised|
 |`EMGComp_Method`, `EMGComp_N`, `EMGComp_Slope`, `EMGComp_Intercept`, `EMGComp_InterceptWeight`, `EMGComp_Adjustment(mV)`, `EMGComp_PseudoR2`, `EMGComp_Rho_Post`|Excitability-compensation fit: method / status, N, regression coefficients and intercept weighting, per-trial adjustment, and diagnostics (pseudo-R² and residual PTP–EMG correlation)|
@@ -1894,7 +1964,7 @@ The optional Rust extension `mep_cmap_io` provides accelerated I/O for the Spike
 
 If you use MEP-CMAP Analyser in published research, please cite:
 
-> Justin W. Andrushko. (2026). jandrushko/mep-cmap-analyser: MEP-CMAP Analyser (Version v1.6.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21810844
+> Justin W. Andrushko. (2026). jandrushko/mep-cmap-analyser: MEP-CMAP Analyser (Version v1.7.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.21810844
 > https://github.com/jandrushko/mep-cmap-analyser
 
 ---

@@ -15,13 +15,17 @@ changed: they are not overwritten, they accumulate beside the current set.
 
 WHAT COUNTS AS CURRENT
 
-The session JSON is the authority. Its own filename carries the prefix the
-recording's outputs were written under -- the same rule the batch re-runner
-uses to pin its output prefix (``reprocess_ui._reprocess_saved_prefix``), so
-the two cannot disagree about which files belong to a session.
+The session JSON is the authority. The prefix its outputs are under is its
+own filename's, or, for a session saved before 1.7.0 whose name followed a
+different rule from its outputs', the one the analysis gave them
+(``session_outputs.output_prefix``) -- the same rule the batch re-runner uses
+to pin its output prefix (``reprocess_ui._reprocess_output_prefix``), so the
+two cannot disagree about which files belong to a session.
 
 A result file is CURRENT when it sits in the foldered layout under a prefix
-some session JSON in that folder claims. Everything else is superseded:
+some session JSON in that folder claims. A recording analysed on several
+channels writes each channel's outputs under ``<prefix>_channel-<name>``; the
+session claims those too (:func:`_claims`). Everything else is superseded:
 
 ``flat-layout``
     In ``results/`` directly, under a claimed prefix. The foldered copy is the
@@ -130,12 +134,16 @@ class ArchivePlan:
 
 
 def _claimed_prefixes(session_dir: str) -> set:
-    """Prefixes the session JSONs in one ses- folder claim.
+    """Prefixes the session JSONs in one ses- folder claim: for each, the one
+    its outputs are under (session_outputs.output_prefix).
 
-    The session filename is the record of the prefix its outputs carry. Taken
-    from the name rather than from a field inside, because a session written
-    before that field existed still has a name.
+    Usually the session's own name. Not for a session saved before 1.7.0
+    whose name followed a different rule from its outputs': claiming its name
+    alone took its current results for files written under an old name and
+    moved them aside. Where a session's outputs are under both names, the
+    newer set is claimed and the other is superseded.
     """
+    from .session_outputs import output_prefix
     out = set()
     try:
         names = os.listdir(session_dir)
@@ -143,8 +151,31 @@ def _claimed_prefixes(session_dir: str) -> set:
         return out
     for name in names:
         if name.endswith("_session.json"):
-            out.add(name[: -len("_session.json")])
+            out.add(output_prefix(os.path.join(session_dir, name)))
     return out
+
+
+#: What the pipeline adds to a session's prefix for each channel's outputs
+#: when several channels are analysed (results_layout, study_update_run).
+_CHANNEL_TAG = "_channel-"
+
+
+def _claims(prefix: str, prefixes: set) -> bool:
+    """Whether a file written under *prefix* belongs to one of the sessions
+    claiming *prefixes*: the prefix itself, or one of them with a channel tag.
+
+    Matching the bare prefix alone took every output of a recording analysed
+    on several channels for one written under an old name, and archived the
+    current results of exactly the recordings a study re-run had just made.
+    """
+    if prefix in prefixes:
+        return True
+    i = prefix.rfind(_CHANNEL_TAG)
+    while i > 0:
+        if prefix[:i] in prefixes:
+            return True
+        i = prefix.rfind(_CHANNEL_TAG, 0, i)
+    return False
 
 
 def _prefix_of(filename: str) -> str:
@@ -234,14 +265,14 @@ def plan_archive(derivatives_root: str) -> ArchivePlan:
             _prefix_of(os.path.basename(p))
             for p in files
             if _is_foldered(p, session_dir)
-            and _prefix_of(os.path.basename(p)) in prefixes
+            and _claims(_prefix_of(os.path.basename(p)), prefixes)
         }
 
         stale_flat = {}
         for path in files:
             name = os.path.basename(path)
             prefix = _prefix_of(name)
-            claimed = prefix in prefixes
+            claimed = _claims(prefix, prefixes)
             foldered = _is_foldered(path, session_dir)
 
             if claimed and foldered:

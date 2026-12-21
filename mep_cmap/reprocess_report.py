@@ -34,7 +34,11 @@ from __future__ import annotations
 #: into several rows that share a StimType: a row for A-pre reports
 #: StimType=A, Condition=pre. Without it those rows collide and every one of
 #: them reads as changed.
-IDENTITY = ("File", "StimType", "Condition", "Segment")
+#:
+#: Channel is included because a recording analysed on several channels
+#: writes one trial file per channel, and the re-run reads them together:
+#: without it the channels' rows collide and only the first is compared.
+IDENTITY = ("File", "Channel", "StimType", "Condition", "Segment")
 
 #: Values that mean "nothing here". Blank and NaN are written differently by
 #: different versions of the writer and must not read as a change.

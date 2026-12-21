@@ -368,14 +368,19 @@ def _find(session_dir, prefix, suffix):
 def _trials_files(derivatives_root):
     """(session_dir, trials_path, prefix, session_path) for every current
     trial file: one per session, or one per channel of a multi-channel run
-    (``<prefix>_channel-<name>``), the newest layout where both exist."""
+    (``<prefix>_channel-<name>``), the newest layout where both exist.
+
+    Under the prefix the session's outputs are under, which for a session
+    saved before 1.7.0 need not be its own name (session_outputs): taking the
+    name skipped every recording whose outputs were named otherwise."""
+    from .session_outputs import output_prefix
     out = []
     for session_dir in _session_dirs(derivatives_root):
         for sname in sorted(os.listdir(session_dir)):
             if not sname.endswith("_session.json"):
                 continue
-            sprefix = sname[: -len("_session.json")]
             spath = os.path.join(session_dir, sname)
+            sprefix = output_prefix(spath)
             prefixes = {sprefix}
             for folder in _FOLDERS["trials.csv"]:
                 pat = os.path.join(glob.escape(os.path.join(session_dir, folder)),

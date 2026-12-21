@@ -113,6 +113,66 @@ def test_prefix_is_claimed_only_within_its_own_session(tmp_path):
     assert len(strays) == 1
 
 
+def _channels(root, prefix="sub-01_ses-01_task-rest_measure-CSE",
+              channels=("TA", "Sol-CL"), flat=False, foldered=True):
+    """A recording analysed on several channels: one session, each channel's
+    outputs under <prefix>_channel-<name>, as the pipeline names them."""
+    d = _session(root)
+    _touch(os.path.join(d, f"{prefix}_session.json"), "{}")
+    for ch in channels:
+        tagged = f"{prefix}_channel-{ch}"
+        if flat:
+            _touch(os.path.join(d, "results", f"{tagged}_trials.csv"))
+        if foldered:
+            _touch(os.path.join(d, "results", "trial-level", f"{tagged}_trials.csv"))
+            _touch(os.path.join(d, "results", "summary", f"{tagged}_summary.csv"))
+            _touch(os.path.join(d, "results", "report", f"{tagged}_reporting.json"))
+    return d, prefix
+
+
+def test_each_channels_outputs_belong_to_the_session(tmp_path):
+    # A study re-run had just written these. Matching the bare prefix took
+    # all of them for outputs of an old naming rule and archived them.
+    root = str(tmp_path / "derivatives")
+    _channels(root)
+    plan = AS.plan_archive(root)
+    assert plan.n_items == 0
+    assert len(plan.current) == 6
+    assert plan.stale == []
+
+
+def test_a_channels_flat_copy_is_archived_beside_its_foldered_one(tmp_path):
+    root = str(tmp_path / "derivatives")
+    _channels(root, flat=True)
+    plan = AS.plan_archive(root)
+    assert {i.reason for i in plan.items} == {AS.REASON_FLAT}
+    assert sorted(i.basename for i in plan.items) == [
+        "sub-01_ses-01_task-rest_measure-CSE_channel-Sol-CL_trials.csv",
+        "sub-01_ses-01_task-rest_measure-CSE_channel-TA_trials.csv"]
+    assert len(plan.current) == 6
+
+
+def test_a_channels_only_copy_is_left_alone(tmp_path):
+    root = str(tmp_path / "derivatives")
+    _channels(root, flat=True, foldered=False)
+    plan = AS.plan_archive(root)
+    assert plan.n_items == 0
+    assert len(plan.stale) == 2
+
+
+def test_a_channel_tag_on_another_prefix_is_still_unclaimed(tmp_path):
+    root = str(tmp_path / "derivatives")
+    d, prefix = _channels(root)
+    _touch(os.path.join(d, "results", "trial-level", "orphan_task-x_channel-TA_trials.csv"))
+    # A prefix that only starts like the session's is not the session's.
+    _touch(os.path.join(d, "results", "trial-level", f"{prefix}2_channel-TA_trials.csv"))
+    plan = AS.plan_archive(root)
+    assert sorted(i.basename for i in plan.items) == [
+        "orphan_task-x_channel-TA_trials.csv",
+        f"{prefix}2_channel-TA_trials.csv"]
+    assert {i.reason for i in plan.items} == {AS.REASON_UNCLAIMED}
+
+
 def test_folder_without_session_json_is_skipped(tmp_path):
     # Nothing to judge its outputs against, so nothing is archived from it.
     root = str(tmp_path / "derivatives")

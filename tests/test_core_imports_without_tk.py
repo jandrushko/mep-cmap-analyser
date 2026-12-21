@@ -21,6 +21,7 @@ GUI_MODULES = {
     "app", "bidsify_dialog", "bidsify_tab", "conditions_tab",
     "event_source_dialog", "filter_preview", "format_wizard", "inspector",
     "overlay", "preview", "renormalise_ui", "reprocess_ui", "stage2",
+    "study_update_ui",
     "stim_params_dialog", "tk_compat", "tooltips",
 }
 

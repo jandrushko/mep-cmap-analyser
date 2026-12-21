@@ -65,7 +65,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog, scrolledtext, fon
 from .compat import _np_trapz
 from .tk_compat import (bind_context_menu, maximise, fit_to_screen,
                         attach_hscroll)
-from .bids import StudyMetadata, _sanitise_bids_label, TOOL_VERSION
+from .bids import StudyMetadata, TOOL_VERSION
 from .bidsify_tab import BidsifyTabMixin
 from .conditions_tab import ConditionsTabMixin
 from .tooltips import (INFO_ICON, Tooltip, attach_info_icon, check_with_help,
@@ -95,6 +95,7 @@ from .stage2         import Stage2Mixin
 from .filter_preview import FilterPreviewMixin
 from .reprocess_ui import ReprocessMixin
 from .renormalise_ui import RenormaliseMixin
+from .study_update_ui import StudyUpdateMixin
 
 # Labels for the per-recording selected-column override. Three, not a
 # checkbox: "use the preference" must stay distinguishable from "off for this
@@ -539,7 +540,7 @@ COLUMN_HELP = {
 
 class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                      PreviewDetectionMixin, ConditionsTabMixin,
-                     ReprocessMixin, RenormaliseMixin):
+                     ReprocessMixin, RenormaliseMixin, StudyUpdateMixin):
     def __init__(self, root):
         self.root = root
         # ── State that setup_gui() widgets depend on — must come first ────────
@@ -576,6 +577,10 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         # a later save keeps the record rather than dropping a key it does not
         # build.
         self._normalisation_changes = []
+        # Each "Bring study up to date" this recording went through: from
+        # which version, which settings changed and what happened to its
+        # markers (study_update.history_entry). Kept like the above.
+        self._processing_updates = []
         self.latency_map        = {}
         self.latency_stim_map   = {}
         self.latency_muscle_map = {}
@@ -1592,7 +1597,10 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             # the inspector call site every time a detector gains a parameter
             # -- and forgetting one silently substitutes a default for the
             # user's setting, with no error and a plausible result.
-            **_detection_prefs_snapshot(),
+            # A study re-run overrides some with what each recording was
+            # analysed with (study_update_run.detection_for_run).
+            **{**_detection_prefs_snapshot(),
+               **(getattr(self, "_rerun_detection", None) or {})},
             peak_fraction         = self.onset_peak_fraction.get(),
             min_amp               = self.onset_min_amplitude.get(),
             slope_threshold       = self.onset_slope_threshold.get(),
@@ -1638,6 +1646,9 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                                  if hasattr(self, "channel_dd") else []),
             chan_settings     = copy.deepcopy(self._chan_settings),
             chan_segment_meta = copy.deepcopy(self._chan_segment_meta),
+            # Set only by "Bring study up to date" after a filter change.
+            marker_resnap_radius = int(getattr(self, "_study_update_resnap",
+                                               0) or 0),
             label_map         = self.label_map.copy(),
             color_map         = self.color_map.copy(),
             window_map        = dict(self.window_map),
@@ -2152,6 +2163,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                     # peak-to-peak values on a real recording.
                     existing_segments_metadata = dict(
                         params.get("chan_segment_meta", {}).get(_ch, {})),
+                    marker_resnap_radius = params.get("marker_resnap_radius", 0),
 
                     enable_inspector     = params["enable_inspector"],
                     average_mode         = params["average_mode"],
@@ -2195,8 +2207,15 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                 # This channel's outlier decisions, saved with the session so a
                 # re-run reuses them rather than asking again.
                 _dec = (_outcome or {}).get("outlier_decisions") or {}
+                # A trial a study update kept only because nobody was there
+                # to ask is not a decision, and saving it as "kept" would
+                # answer the question on the analyst's behalf next time.
+                _dec = self._study_update_strip_undecided(_ch, _dec)
                 if _dec:
                     self._outlier_decisions.setdefault(str(_ch), {}).update(_dec)
+                # Peak markers this run moved to follow a changed signal,
+                # saved so the session holds the positions it measured at.
+                self._study_update_save_markers(_ch, _outcome)
                 for _fname, _why in ((_outcome or {}).get("failed") or []):
                     _run_failures.append((_nm, _fname, _why))
 
@@ -2258,6 +2277,12 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                                    f"decision(s) reused for {_st}"))
         if not unmatched:
             return kept
+        if getattr(self, "_unattended", None) is not None \
+                and getattr(self, "_study_update", None):
+            # A study update keeps the earlier decisions and does not stop
+            # for new ones: the trials are kept for now, left undecided in
+            # the session, and the recording is marked for review.
+            return kept + self._study_update_note_undecided(_ch, unmatched)
         if getattr(self, "_unattended", None) is not None:
             raise RuntimeError(
                 f"{len(unmatched)} flagged trial(s) in '{_st}' have no saved "
@@ -2289,6 +2314,9 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         file_menu.add_command(
             label="Re-run study from saved sessions\u2026",
             command=self.reprocess_study)
+        file_menu.add_command(
+            label="Bring study up to date\u2026",
+            command=self.update_study)
         file_menu.add_command(
             label="Change normalisation across study\u2026",
             command=self.renormalise_study)
@@ -3200,6 +3228,8 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         # written exactly as before.
         if getattr(self, "_normalisation_changes", None):
             session["normalisation_changes"] = list(self._normalisation_changes)
+        if getattr(self, "_processing_updates", None):
+            session["processing_updates"] = list(self._processing_updates)
         return session
 
     def session_path(self):
@@ -3215,16 +3245,23 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         fp = self.file_path.get()
         if not fp:
             return None
-        return session_path_for(
-            fp,
-            getattr(self, "study_metadata", None),
-            (self.derivatives_path.get()
-             if hasattr(self, "derivatives_path") else ""),
-            # A batch re-run writes back to the session it was restored from.
-            # Applied HERE because this is the one place the session path is
-            # decided; _autosave_session computes a prefix of its own but then
-            # discards it and calls this, so pinning it there did nothing.
-            prefix_override=getattr(self, "_bids_prefix_override", None))
+        meta = getattr(self, "study_metadata", None)
+        root = (self.derivatives_path.get()
+                if hasattr(self, "derivatives_path") else "")
+        # A batch re-run writes back to the session it was restored from.
+        # Applied HERE because this is the one place the session path is
+        # decided. Its own pin, not the outputs' (_bids_prefix_override):
+        # sessions saved before 1.7.0 were named by a different rule from
+        # their outputs (session_outputs), so the two names can differ.
+        pinned = (getattr(self, "_session_prefix_override", None)
+                  or getattr(self, "_bids_prefix_override", None))
+        if pinned:
+            return session_path_for(fp, meta, root, prefix_override=pinned)
+        # Otherwise named as the outputs are, unless the recording already
+        # has a session saved under the rule before 1.7.0, which keeps its
+        # name rather than gaining a second file beside it.
+        from .bids import session_path_to_save
+        return session_path_to_save(fp, meta, root)
 
     def _owned_condition_rows(self) -> list:
         """The applied condition rows, if they belong to the open recording.
@@ -3513,15 +3550,8 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             meta = getattr(self, 'study_metadata', None)
 
             # ── Build save path ───────────────────────────────────────────────
-            _file_stem   = pathlib.Path(fp).stem if fp else "mep_cmap"
-            _meta_prefix = meta.bids_prefix() if meta else ""
-            # Delegate to the module-level helper so BIDS-named source files
-            # never produce redundant prefix tokens in the session JSON name.
-            bids_prefix = _make_bids_prefix(_meta_prefix, _file_stem)
-            # NOTE: this local is only used for logging below. The path
-            # actually written is session_path(), which computes its own and
-            # is where the re-run's prefix pin is applied.
-
+            # The path itself is session_path()'s, which applies the naming
+            # rule and the re-run's pin.
             source_dir  = os.path.dirname(fp) if fp else os.getcwd()
             deriv_root  = (self.derivatives_path.get()
                            if hasattr(self, 'derivatives_path') and
@@ -3739,6 +3769,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
             (sess.get("reference_method_map") or {}).items()
             if isinstance(v, dict)}
         self._normalisation_changes = list(sess.get("normalisation_changes") or [])
+        self._processing_updates = list(sess.get("processing_updates") or [])
         self._reference_display=sess.get("reference_display",{})
         _lm = sess.get("latency_map", {})
         self.latency_map = {k: tuple(v) for k, v in _lm.items()} if _lm else {}
@@ -4422,6 +4453,7 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         self._chan_segment_meta = {}
         self._outlier_decisions = {}
         self._normalisation_changes = []
+        self._processing_updates = []
         # Event sources describe one recording's channels and markers, so they
         # cannot carry to another file any more than a channel index can.
         self.event_sources = {}
@@ -6166,22 +6198,16 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
                     task=_parsed['task'], timepoint=_parsed['timepoint'],
                     limb=_parsed['limb'], measure=_parsed['measure'],
                     acq=_parsed['acq'])
-                _sp = session_path_for(
-                    str(p), _meta,
-                    (self.derivatives_path.get()
-                     if hasattr(self, "derivatives_path") else ""))
-                if _sp:
+                # Named by the current rule and by the one before 1.7.0, in
+                # the current layout and where versions before 1.4.8 kept it,
+                # or a reset would leave an older session to be restored on
+                # the next open.
+                from .bids import session_paths_for
+                for _sp in session_paths_for(
+                        str(p), _meta,
+                        (self.derivatives_path.get()
+                         if hasattr(self, "derivatives_path") else "")):
                     _sess_candidates.append(pathlib.Path(_sp))
-                # And where versions before 1.4.8 kept it, or a reset of a
-                # not-yet-migrated study would leave its session to be
-                # restored on the next open.
-                _sp_old = session_path_for(
-                    str(p), _meta,
-                    (self.derivatives_path.get()
-                     if hasattr(self, "derivatives_path") else ""),
-                    legacy=True)
-                if _sp_old:
-                    _sess_candidates.append(pathlib.Path(_sp_old))
             except Exception:               # noqa: BLE001 — never block a reset
                 pass
             # The pre-derivatives location too, so a file last touched by an
@@ -8157,19 +8183,8 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         e.g. sub-015_ses-2_task-limb_tp-pre_... → {participant_id:'sub-015', ...}
         Returns dict; any unparsed field is empty string.
         """
-        name   = pathlib.Path(fpath).stem
-        result = {'participant_id': '', 'session': '', 'task': '',
-                  'timepoint': '', 'limb': '', 'measure': '', 'acq': ''}
-        for part in name.split('_'):
-            pl = part.lower()
-            if   pl.startswith('sub-'):     result['participant_id'] = part
-            elif pl.startswith('ses-'):     result['session']        = part
-            elif pl.startswith('task-'):    result['task']           = part[5:]
-            elif pl.startswith('tp-'):      result['timepoint']      = part[3:]
-            elif pl.startswith('limb-'):    result['limb']           = part[5:]
-            elif pl.startswith('measure-'): result['measure']        = part[8:]
-            elif pl.startswith('acq-'):     result['acq']            = part[4:]
-        return result
+        from .bids import parse_bids_filename
+        return parse_bids_filename(fpath)
 
     def prompt_study_metadata(self, context: str = ""):
         """
@@ -8250,7 +8265,8 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         tk.Label(win, text="Measure type").grid(row=7+_row_offset, column=0, sticky="e", **pad)
         measure_frame = tk.Frame(win)
         measure_frame.grid(row=7+_row_offset, column=1, columnspan=2, sticky="w")
-        _measure_choices = ['CSE', 'SICI', 'ICF', 'LICI', 'SAI', 'LAI', 'M-wave', 'CMEP', 'Other']
+        from .bids import MEASURE_CHOICES
+        _measure_choices = list(MEASURE_CHOICES)
         measure_cb = ttk.Combobox(measure_frame, textvariable=v_measure,
                                   values=_measure_choices, width=10)
         measure_cb.pack(side="left")
@@ -8264,31 +8280,18 @@ class TMSAnalysisApp(Stage2Mixin, FilterPreviewMixin, BidsifyTabMixin,
         err_lbl.grid(row=9+_row_offset, column=0, columnspan=3, sticky="w", padx=10)
 
         def _save(_e=None):
-            raw_sub = v_sub.get().strip()
-            if not raw_sub:
-                err_lbl.config(text="Participant ID is required.")
+            # The cleaning rules live in bids.metadata_from_fields, shared
+            # with the browser edition.
+            from .bids import metadata_from_fields
+            try:
+                self.study_metadata = metadata_from_fields(
+                    participant_id=v_sub.get(), session=v_ses.get(),
+                    task=v_task.get(), timepoint=v_tp.get(),
+                    limb=v_limb.get(), measure=v_measure.get(),
+                    acq=v_acq.get())
+            except ValueError as exc:
+                err_lbl.config(text=str(exc))
                 return
-            # Ensure sub- prefix
-            if not raw_sub.lower().startswith("sub-"):
-                raw_sub = "sub-" + raw_sub
-            # Sanitise each field
-            sub  = "sub-" + _sanitise_bids_label(raw_sub[4:])
-            ses  = "ses-" + _sanitise_bids_label(v_ses.get().lstrip("ses-").strip() or "01")
-            task = _sanitise_bids_label(v_task.get()) if v_task.get().strip() else ""
-            tp   = _sanitise_bids_label(v_tp.get())   if v_tp.get().strip()   else ""
-
-            limb    = _sanitise_bids_label(v_limb.get()).lower()    if v_limb.get().strip()    else ""
-            measure = _sanitise_bids_label(v_measure.get())         if v_measure.get().strip() else ""
-            acq     = _sanitise_bids_label(v_acq.get())             if v_acq.get().strip()     else ""
-            self.study_metadata = StudyMetadata(
-                participant_id = sub,
-                session        = ses,
-                task           = task,
-                timepoint      = tp,
-                limb           = limb,
-                measure        = measure,
-                acq            = acq,
-            )
             self._remembered_meta = self.study_metadata if v_rem.get() else None
             win.destroy()
 

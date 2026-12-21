@@ -405,28 +405,22 @@ class PipelineConfig:
     # those groups plus the protected columns. trials.csv itself is never
     # affected by this.
     column_selection:      list  = None
+    # How far a hand-placed peak marker may move to follow the signal's
+    # extreme. 0, the default, leaves every marker exactly where it was saved,
+    # which is what every run did before this. Only "Bring study up to date"
+    # sets it, and only when the filtering changed: see study_update.
+    marker_resnap_radius:  int   = 0
 
 
 def _make_bids_prefix(meta_prefix, file_stem):
     """Build a unique, clean bids_prefix from metadata and file stem.
-    Strips sub-/ses- tokens (always redundant) and any token already
-    verbatim in the metadata prefix (e.g. limb-left duplication).
-    Falls back to full stem if nothing unique remains.
+
+    The rule is bids.analysis_prefix, shared with the session's name
+    (bids.session_path_for) and with the code that finds a session's outputs
+    (session_outputs), so the three cannot drift apart.
     """
-    import re as _re
-    if not meta_prefix:
-        return file_stem
-    if file_stem in meta_prefix:
-        return meta_prefix
-    unique = []
-    for t in file_stem.split("_"):
-        if _re.match(r"^sub-", t, _re.I) or _re.match(r"^ses-", t, _re.I):
-            continue
-        if t in meta_prefix or t.lower() in meta_prefix.lower():
-            continue
-        unique.append(t)
-    suffix = "_".join(unique) if unique else file_stem
-    return f"{meta_prefix}_{suffix}"
+    from .bids import analysis_prefix
+    return analysis_prefix(meta_prefix, file_stem)
 
 
 def events_past_recording_end(stim_times, duration_s, tolerance_s=1.0):
@@ -1040,6 +1034,43 @@ def pipeline_review_outliers(stim_type, name, emg_segments, prestim_segments,
         for o in flagged if o not in kept
     ]
     return rejected_indices, log_entries
+
+
+def pipeline_resnap_peaks(segments_metadata, segments_by_type, radius,
+                          offset_for):
+    """Move hand-placed peak markers to the extreme of the signal they sit on.
+
+    For "Bring study up to date" after a filter change: a stored peak marker
+    is a sample position, and a filter moves the extreme it marked by a
+    sample or two. ``segments_by_type`` holds each type's trials as this run
+    measures them, ``offset_for(stim_type)`` converts a stored position into
+    them. Entries are replaced, not edited, so the caller's saved copy is
+    untouched; the moves are returned for it to save.
+
+    Returns ``(updates, edges)``: {(stim_type, idx): {field: new}} and
+    [(stim_type, trial number, [fields])] for markers whose new extreme lies
+    at the edge of the reach (study_update.resnap_peaks).
+    """
+    from .study_update import resnap_peaks
+    updates, edges = {}, []
+    for key, entry in list((segments_metadata or {}).items()):
+        try:
+            stim_type, idx = key
+            segs = segments_by_type.get(stim_type)
+            if segs is None or not (0 <= int(idx) < len(segs)):
+                continue
+            new, at_edge = resnap_peaks(np.asarray(segs[int(idx)], float),
+                                        entry, offset_for(stim_type), radius)
+        except Exception:                   # noqa: BLE001 — leave it as saved
+            continue
+        if new:
+            moved = dict(entry)
+            moved.update(new)
+            segments_metadata[key] = moved
+            updates[key] = new
+        if at_edge:
+            edges.append((stim_type, int(idx) + 1, at_edge))
+    return updates, edges
 
 
 ARTEFACT_FLOOR_MS = 2.0
@@ -2043,6 +2074,35 @@ def pipeline_quantify_segments(stim_type, segs_all, prestim_all,
     return auto_rows, manual_rows, header_vals, with_out_row, ptps
 
 
+#: Trial-file columns written to six decimals (see _for_file).
+_ROUNDED_FOR_FILE = ("AUC(mV*s)", "Adjusted_PTP_QR(mV)")
+
+
+def _detrended_z(resid, values):
+    """Each residual in SDs of the residuals; NaN, written blank, where that
+    is undefined.
+
+    A straight line through two points passes through both, so with fewer
+    than three trials (or trials lying on a line) the residuals are zero and
+    their SD is rounding error. Dividing one by the other gave numbers such
+    as 0.707 or 1.414 that were decided by the last bit of the arithmetic,
+    and so changed from one computer to another.
+    """
+    n = len(resid)
+    if n < 3:
+        return np.full(n, np.nan)
+    sd = float(np.std(resid, ddof=1))
+    scale = float(np.max(np.abs(values))) if n else 0.0
+    if not sd > 1e-9 * max(scale, 1e-12):
+        return np.full(n, np.nan)
+    return resid / sd
+
+
+def _z_for_row(value):
+    value = float(value)
+    return round(value, 3) if np.isfinite(value) else None
+
+
 def pipeline_compute_pooled_stats(ptps_per_stim, stim_times_per_stim,
                                    latency_rows_auto, latency_rows_manual):
     """Compute pooled Z-scores and linear detrending across all stim types.
@@ -2080,12 +2140,11 @@ def pipeline_compute_pooled_stats(ptps_per_stim, stim_times_per_stim,
             slp, icp = np.polyfit(x, pa, 1)
             resid    = pa - (slp * x + icp)
             det_mean = resid + float(pa.mean())
-            sd       = float(resid.std(ddof=1))
-            det_z    = resid / sd if sd > 0 else np.zeros(n)
+            det_z    = _detrended_z(resid, pa)
         else:
             resid    = np.zeros(n)
             det_mean = pa.copy().astype(float)
-            det_z    = np.zeros(n)
+            det_z    = np.full(n, np.nan)
         wc_det_mean_by_type[st] = det_mean
         wc_det_z_by_type[st]    = det_z
 
@@ -2107,11 +2166,10 @@ def pipeline_compute_pooled_stats(ptps_per_stim, stim_times_per_stim,
         slp_s, icp_s = np.polyfit(sess_x, sess_ptp, 1)
         sess_resid   = sess_ptp - (slp_s * sess_x + icp_s)
         sess_det     = sess_resid + grand_mean
-        sd_s         = float(sess_resid.std(ddof=1))
-        sess_det_z   = sess_resid / sd_s if sd_s > 0 else np.zeros(n_sess)
+        sess_det_z   = _detrended_z(sess_resid, sess_ptp)
     else:
         sess_det   = sess_ptp.copy()
-        sess_det_z = np.zeros(n_sess)
+        sess_det_z = np.full(n_sess, np.nan)
 
     # Map session detrended values back to (stim_type, local_idx)
     sess_det_mean_by_type = {st: np.empty(len(pa)) for st, pa in ptps_per_stim.items()}
@@ -2136,9 +2194,9 @@ def pipeline_compute_pooled_stats(ptps_per_stim, stim_times_per_stim,
             abs_i = cum_off + off
             pz  = round(float(pz_by_type[st][ti]),            3)
             wdv = round(float(wc_det_mean_by_type[st][ti]),   4)
-            wdz = round(float(wc_det_z_by_type[st][ti]),      3)
+            wdz = _z_for_row(wc_det_z_by_type[st][ti])
             sdv = round(float(sess_det_mean_by_type[st][ti]), 4)
-            sdz = round(float(sess_det_z_by_type[st][ti]),    3)
+            sdz = _z_for_row(sess_det_z_by_type[st][ti])
             seg_ov, stim_t, tsl = overall_rank.get((st, ti), (None, None, None))
             for rows in (latency_rows_auto, latency_rows_manual):
                 rows[-abs_i][_C_SEG_OV] = seg_ov
@@ -2465,11 +2523,23 @@ def pipeline_write_outputs(latency_manual, results_out, bids_prefix,
 
         A copy: the table itself stays at full precision for anything computed
         from it, so only what is displayed is rounded, never what is measured.
+
+        The area and the excitability-compensated amplitude are rounded too,
+        to six decimals (as the condition averages' area already was). Written
+        at full precision they carried the last bits of the arithmetic, which
+        differ between computers and builds of numpy; a re-run compares the
+        file as written (reprocess_report), so a study re-run anywhere else
+        was flagged as changed for a difference of 1e-16. Six decimals keeps
+        Normalised_Adjusted_PTP_QR, which Change normalisation recomputes from
+        this column, equal to a full re-run's.
         """
         if df is None or not len(df) or "PTP(mV)" not in df.columns:
             return df
         out = df.copy()
         out["PTP(mV)"] = pd.to_numeric(out["PTP(mV)"], errors="coerce").round(3)
+        for col in _ROUNDED_FOR_FILE:
+            if col in out.columns:
+                out[col] = pd.to_numeric(out[col], errors="coerce").round(6)
         return out
 
     def _tag_channel(df):
@@ -3469,7 +3539,8 @@ def run_pipeline(input_path,
                  # re-read state the analyst may be editing while it runs.
                  nibs_record=None,
                  existing_segments_metadata=None,
-                 settings_provenance=None):
+                 settings_provenance=None,
+                 marker_resnap_radius=0):
     """
     Orchestrate the full per-file MEP/CMAP analysis pipeline.
 
@@ -3540,6 +3611,7 @@ def run_pipeline(input_path,
         crop_ranges=list(crop_ranges) if crop_ranges else None,
         crop_start=crop_start,
         crop_end=crop_end,
+        marker_resnap_radius=int(marker_resnap_radius or 0),
     )
 
     # ── BIDS output paths ─────────────────────────────────────────────────────
@@ -3674,6 +3746,11 @@ def run_pipeline(input_path,
     # The analyst's outlier decisions, per stimulus type, returned with the
     # outcome so the caller can save them with the session.
     _outlier_decisions_out = {}
+    # Peak markers moved to follow a changed signal (marker_resnap_radius),
+    # returned so the caller can save them: the session must hold the
+    # positions this run measured at, or the next run reads the old ones.
+    _marker_updates = {}
+    _marker_edges = []
     rng = default_rng(42)
 
     # Files that raised part way through. Each is logged where it fails, but
@@ -3987,6 +4064,14 @@ def run_pipeline(input_path,
                                    for _st, _mi in _means.items()})
                 else:
                     _avg_meta.update(_avg_seed)
+                if cfg.marker_resnap_radius:
+                    # The mean is stored in the Inspector's own positions.
+                    _upd, _edg = pipeline_resnap_peaks(
+                        _avg_meta,
+                        {_st: [_mi["mean"]] for _st, _mi in _means.items()},
+                        cfg.marker_resnap_radius, offset_for=lambda _st: 0)
+                    _marker_updates.update(_upd)
+                    _marker_edges.extend(_edg)
                 _avg_rows = pipeline_quantify_averaged(
                     _means, _avg_meta, fs, cfg,
                     custom_labels or {}, name, log_callback=log_callback)
@@ -4093,6 +4178,19 @@ def run_pipeline(input_path,
                     wide_window_s=cfg.wide_window_s,
                     auto_meta=auto_meta,
                     ptp_windows_by_type=_ptp_ms_by_type)
+
+            if cfg.marker_resnap_radius:
+                _insp_sb_rs = int(cfg.prestim_ms * fs / 1000)
+                _upd, _edg = pipeline_resnap_peaks(
+                    segments_metadata,
+                    {_st: _inf["segs_all"]
+                     for _st, _inf in stats_per_type.items()},
+                    cfg.marker_resnap_radius,
+                    # The conversion pipeline_quantify_segments applies.
+                    offset_for=lambda _st: (
+                        _insp_sb_rs - window_samples(cfg, _st, fs)[0]))
+                _marker_updates.update(_upd)
+                _marker_edges.extend(_edg)
 
             # Parse inspector metadata
             excluded_sets = defaultdict(set)
@@ -4390,6 +4488,8 @@ def run_pipeline(input_path,
     _outcome = _report_run_outcome(_failed_files, len(txt_files), log_callback,
                                    ok_message="✅ All results saved.")
     _outcome["outlier_decisions"] = _outlier_decisions_out
+    _outcome["marker_updates"] = _marker_updates
+    _outcome["marker_edges"] = _marker_edges
     return _outcome
 
 

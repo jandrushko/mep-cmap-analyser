@@ -12,7 +12,7 @@ import re
 import datetime
 from dataclasses import dataclass, field, asdict
 
-TOOL_VERSION = "1.6.0"
+TOOL_VERSION = "1.7.0"
 
 
 @dataclass
@@ -111,6 +111,69 @@ def _sanitise_bids_label(text: str) -> str:
     return text or "unknown"
 
 
+# ── The Study Metadata dialogue's rules ─────────────────────────────────────
+#
+# Here rather than in app.py so the browser edition, which cannot import the
+# Tk application, fills and cleans the dialogue's fields exactly as it does.
+
+#: The dialogue's fields, in order.
+#: The measure types the dialogue offers; any other may be typed.
+MEASURE_CHOICES = ("CSE", "SICI", "ICF", "LICI", "SAI", "LAI", "M-wave", "CMEP",
+                   "Other")
+
+METADATA_FIELDS = ("participant_id", "session", "task", "timepoint", "limb",
+                   "measure", "acq")
+
+
+def parse_bids_filename(fpath) -> dict:
+    """The BIDS entities a file name carries, as the dialogue is filled from.
+
+    e.g. sub-015_ses-2_task-limb_tp-pre_... -> {participant_id: 'sub-015',
+    session: 'ses-2', task: 'limb', timepoint: 'pre', ...}. The participant
+    and session keep their prefix; any field not found is empty.
+    """
+    name = os.path.splitext(os.path.basename(str(fpath)))[0]
+    result = {k: "" for k in METADATA_FIELDS}
+    for part in name.split('_'):
+        pl = part.lower()
+        if   pl.startswith('sub-'):     result['participant_id'] = part
+        elif pl.startswith('ses-'):     result['session']        = part
+        elif pl.startswith('task-'):    result['task']           = part[5:]
+        elif pl.startswith('tp-'):      result['timepoint']      = part[3:]
+        elif pl.startswith('limb-'):    result['limb']           = part[5:]
+        elif pl.startswith('measure-'): result['measure']        = part[8:]
+        elif pl.startswith('acq-'):     result['acq']            = part[4:]
+    return result
+
+
+def metadata_from_fields(participant_id="", session="", task="", timepoint="",
+                         limb="", measure="", acq="") -> "StudyMetadata":
+    """The dialogue's fields as StudyMetadata, cleaned as it cleans them.
+
+    Raises ValueError when there is no participant ID: output paths are built
+    from it.
+    """
+    raw_sub = (participant_id or "").strip()
+    if not raw_sub:
+        raise ValueError("Participant ID is required.")
+    if not raw_sub.lower().startswith("sub-"):
+        raw_sub = "sub-" + raw_sub
+
+    def _opt(value):
+        return _sanitise_bids_label(value) if (value or "").strip() else ""
+
+    return StudyMetadata(
+        participant_id="sub-" + _sanitise_bids_label(raw_sub[4:]),
+        session="ses-" + _sanitise_bids_label(
+            (session or "").lstrip("ses-").strip() or "01"),
+        task=_opt(task),
+        timepoint=_opt(timepoint),
+        limb=_opt(limb).lower(),
+        measure=_opt(measure),
+        acq=_opt(acq),
+    )
+
+
 # ── Where a recording's derivatives live ─────────────────────────────────────
 #
 # These live here rather than in app.py because things that are NOT the GUI
@@ -122,6 +185,12 @@ def _sanitise_bids_label(text: str) -> str:
 
 def make_bids_prefix(meta_prefix: str, file_stem: str) -> str:
     """Build a unique, clean BIDS prefix from metadata and source file stem.
+
+    BIDS-ify names converted recordings by this rule. Sessions were named by
+    it too before 1.7.0, so it is still how an existing session is found
+    (session_path_for with old_rule=True). It is NOT the rule the analysis
+    names its outputs by, which is :func:`analysis_prefix`: for a BIDS file
+    name ending ``_emg`` this one drops the token and that one keeps it.
 
     Strategy
     --------
@@ -159,10 +228,50 @@ def make_bids_prefix(meta_prefix: str, file_stem: str) -> str:
     return f"{meta_prefix}_{'_'.join(novel)}"
 
 
+def analysis_prefix(meta_prefix: str, file_stem: str) -> str:
+    """The prefix the analysis writes a recording's outputs under.
+
+    Strips sub-/ses- tokens (always redundant) and any token already verbatim
+    in the metadata prefix (e.g. limb-left duplication). Falls back to the
+    full stem if nothing unique remains.
+
+    Moved here from pipeline._make_bids_prefix, which now calls it, so that
+    the session can be named by the same rule (session_path_for) and code
+    that is not the analysis can work out what the analysis called a
+    recording's outputs (session_outputs).
+    """
+    if not meta_prefix:
+        return file_stem
+    if file_stem in meta_prefix:
+        return meta_prefix
+    unique = []
+    for t in file_stem.split("_"):
+        if re.match(r"^sub-", t, re.I) or re.match(r"^ses-", t, re.I):
+            continue
+        if t in meta_prefix or t.lower() in meta_prefix.lower():
+            continue
+        unique.append(t)
+    suffix = "_".join(unique) if unique else file_stem
+    return f"{meta_prefix}_{suffix}"
+
+
+def output_prefix_for(source_path: str, metadata=None) -> str:
+    """The prefix an analysis of *source_path* writes its outputs under.
+
+    As the pipeline computes it: :func:`analysis_prefix` of the metadata's
+    prefix and the file's stem, with empty metadata when none was entered.
+    A batch re-run pins its own (pipeline_run's bids_prefix_override), and a
+    multi-channel run adds a channel tag to this.
+    """
+    stem = os.path.splitext(os.path.basename(source_path or ""))[0]
+    return analysis_prefix((metadata or StudyMetadata()).bids_prefix(), stem)
+
+
 def session_path_for(source_path: str, metadata=None,
                      derivatives_root: str = "",
                      prefix_override: str = "",
-                     legacy: bool = False) -> str:
+                     legacy: bool = False,
+                     old_rule: bool = False) -> str:
     """Where a recording's session JSON lives.
 
         <study>/derivatives/mep-cmap-analyser/<sub>/<ses>/emg/<bids_prefix>_session.json
@@ -188,12 +297,25 @@ def session_path_for(source_path: str, metadata=None,
     anything working over a list of recordings has none of them loaded. Two
     builders would drift, and the one that drifted would delete or fail to find
     files silently.
+
+    NAMED AS THE OUTPUTS ARE (:func:`output_prefix_for`), from 1.7.0. Before,
+    the session was named by :func:`make_bids_prefix` and the outputs by the
+    analysis's own rule, and the two disagree for a BIDS file name ending
+    ``_emg`` (the session ``..._task-tms_session.json``, the outputs
+    ``..._task-tms_emg_trials.csv``) and for many non-BIDS ones. Everything
+    that found a recording's outputs by its session's name missed them.
+    ``old_rule=True`` gives the name a session made before then has; such a
+    session keeps it (:func:`session_path_to_save`), and its outputs are found
+    under either name (session_outputs).
     """
     if not source_path:
         return ""
-    bids_prefix = make_bids_prefix(
-        metadata.bids_prefix() if metadata else "",
-        os.path.splitext(os.path.basename(source_path))[0])
+    if old_rule:
+        bids_prefix = make_bids_prefix(
+            metadata.bids_prefix() if metadata else "",
+            os.path.splitext(os.path.basename(source_path))[0])
+    else:
+        bids_prefix = output_prefix_for(source_path, metadata)
     # A caller that already knows where the session lives says so.
     #
     # Only the batch re-runner passes this, and it passes the name of the
@@ -209,6 +331,55 @@ def session_path_for(source_path: str, metadata=None,
     save_dir = (legacy_session_output_dir(deriv_root, metadata) if legacy
                 else session_output_dir(deriv_root, metadata))
     return os.path.join(save_dir, f"{bids_prefix}_session.json")
+
+
+def session_paths_for(source_path: str, metadata=None,
+                      derivatives_root: str = "") -> list:
+    """Every place a recording's session may already be, most likely first.
+
+    The current layout, named by the current rule and then by the rule
+    before 1.7.0; then the same in the layout before 1.4.8. For finding a
+    session (bidsify.find_session_for) and for clearing one (the reset): a
+    lookup that tried only the current rule would miss every session saved
+    before it, and a reset would leave them to be restored on the next open.
+    """
+    out = []
+    for legacy in (False, True):
+        for old_rule in (False, True):
+            path = session_path_for(source_path, metadata, derivatives_root,
+                                    legacy=legacy, old_rule=old_rule)
+            if path and path not in out:
+                out.append(path)
+    return out
+
+
+def _exists(path: str) -> bool:
+    try:
+        from .utils import long_path
+    except Exception:                                 # noqa: BLE001
+        def long_path(p):
+            return p
+    return bool(path) and os.path.isfile(long_path(path))
+
+
+def session_path_to_save(source_path: str, metadata=None,
+                         derivatives_root: str = "") -> str:
+    """Where a recording's session is written when nothing pins it.
+
+    Where it already is in the current layout, if it was saved there under
+    the rule before 1.7.0: renaming it would leave the queue, and anything
+    else that holds the old name, pointing at a file that no longer changes,
+    and a second session beside it for the same recording. Otherwise where
+    :func:`session_path_for` puts it. A session in the layout before 1.4.8
+    is not written to where it is: a run saves into the current layout and
+    moves the old one aside (layout_migration).
+    """
+    new = session_path_for(source_path, metadata, derivatives_root)
+    old = session_path_for(source_path, metadata, derivatives_root,
+                           old_rule=True)
+    if old != new and not _exists(new) and _exists(old):
+        return old
+    return new
 
 
 # ── The derivatives layout ───────────────────────────────────────────────────

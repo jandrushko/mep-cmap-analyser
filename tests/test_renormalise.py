@@ -451,9 +451,10 @@ def test_it_is_on_the_file_menu_beside_the_study_re_run():
     src = _app_source()
     a = src.index('label="Re-run study from saved sessions')
     b = src.index('label="Change normalisation across study')
-    assert 0 < b - a < 400
+    # Beside it: "Bring study up to date" sits between the two.
+    assert 0 < b - a < 600
     assert "command=self.renormalise_study" in src
-    assert "ReprocessMixin, RenormaliseMixin)" in src
+    assert "ReprocessMixin, RenormaliseMixin" in src
 
 
 def test_a_later_save_keeps_the_record():

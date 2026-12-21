@@ -663,7 +663,12 @@ class ReprocessMixin:
         self._unattended = dict(plan.get("resolved") or {})
         self._unattended.setdefault(
             "emg_unit", (plan.get("session") or {}).get("emg_unit", ""))
-        self._bids_prefix_override = self._reprocess_saved_prefix(fe)
+        # Outputs go back under the name they are under, and the session back
+        # to its own file. Before 1.7.0 the two were named by different rules
+        # (session_outputs), so one pin for both wrote a second set of
+        # results beside the first for every recording they disagree on.
+        self._bids_prefix_override = self._reprocess_output_prefix(fe)
+        self._session_prefix_override = self._reprocess_saved_prefix(fe)
 
         if plan.get("path") and plan["path"] != fe.path:
             fe.path = plan["path"]
@@ -700,6 +705,24 @@ class ReprocessMixin:
             return False
 
         self._reprocess_adopt_flat_setup()
+        # Bring study up to date: impose its settings and refresh the markers
+        # on the session just restored, before anything runs.
+        imposed = None
+        if getattr(self, "_study_update", None):
+            self._study_update_prepare(file_id, plan)
+            rec = self._study_update_file()
+            imposed = rec.detection if rec is not None else None
+        # The detection preferences this recording was analysed with, from
+        # its analysis records, so a preference changed since (or set
+        # differently on this computer) does not move its onsets. Read into
+        # the run's settings by _snapshot_analysis_params.
+        from . import study_update_run as SUR
+        from .preferences import prefs
+        self._rerun_detection, note = SUR.detection_for_run(
+            SUR.recorded_detection(getattr(fe, "derivatives_json", "") or ""),
+            SUR.current_detection(prefs), imposed)
+        if note:
+            self.log("      " + note)
         return True
 
     def _reprocess_adopt_flat_setup(self):
@@ -819,50 +842,73 @@ class ReprocessMixin:
             return {"columns": [], "unchecked": True}
         findings = RP.compare_trials(before, after)
         self._reprocess_findings[file_id] = findings
-        return findings if RP.needs_review(findings) else None
+        changes = findings if RP.needs_review(findings) else None
+        if getattr(self, "_study_update", None):
+            # A recording can need a look with no value moving: a trial
+            # newly flagged with no decision, or a marker at its reach.
+            changes = self._study_update_review(file_id, changes)
+        return changes
 
     def _reprocess_read_trials(self, fe):
-        """The current trial file for this entry, as a list of dicts."""
-        path = self._reprocess_trials_path(fe)
-        if not path or not os.path.isfile(path):
+        """This entry's current trial rows, every channel's, as dicts."""
+        paths = self._reprocess_trials_paths(fe)
+        if not paths:
             return None
-        try:
-            # Long paths are ordinary in a BIDS study under OneDrive: 265
-            # files in the study this was built against are already past 260
-            # characters, the longest at 369.
-            with open("\\\\?\\" + os.path.abspath(path)
-                      if os.name == "nt" else path,
-                      newline="", encoding="utf-8") as fh:
-                return list(csv.DictReader(fh))
-        except Exception as exc:                      # noqa: BLE001 — reported
-            self.log(f"   ⚠️  Could not read the previous trial file "
-                     f"({os.path.basename(path)}): {exc}")
-            return None
+        rows = []
+        for path in paths:
+            try:
+                # Long paths are ordinary in a BIDS study under OneDrive: 265
+                # files in the study this was built against are already past
+                # 260 characters, the longest at 369.
+                with open("\\\\?\\" + os.path.abspath(path)
+                          if os.name == "nt" else path,
+                          newline="", encoding="utf-8") as fh:
+                    rows.extend(csv.DictReader(fh))
+            except Exception as exc:                  # noqa: BLE001 — reported
+                self.log(f"   ⚠️  Could not read the previous trial file "
+                         f"({os.path.basename(path)}): {exc}")
+                return None
+        return rows
 
     def _reprocess_trials_path(self, fe):
-        """Where this entry's trial file is, old layout or new."""
-        prefix = self._reprocess_saved_prefix(fe)
-        base = os.path.dirname(getattr(fe, "derivatives_json", "") or "")
-        if not prefix or not base:
-            return None
-        name = f"{prefix}_trials.csv"
-        for candidate in (os.path.join(base, "results", "trial-level", name),
-                          os.path.join(base, "results", name),
-                          os.path.join(base, name)):
-            if os.path.isfile(candidate):
-                return candidate
-        return None
+        """Where this entry's trial file is, old layout or new. With several
+        channels, the first channel's."""
+        paths = self._reprocess_trials_paths(fe)
+        return paths[0] if paths else None
+
+    def _reprocess_trials_paths(self, fe):
+        """Every trial file this entry's outputs hold, old layout or new.
+
+        One per channel when several were analysed: the pipeline then tags
+        each pass, writing <prefix>_channel-<name>_trials.csv rather than
+        <prefix>_trials.csv. Looking only for the untagged name found nothing
+        for those recordings, so a re-run could not compare them and marked
+        every one for review. The rule is study_update_run.trials_paths,
+        shared with the browser edition.
+        """
+        from .study_update_run import trials_paths
+        return trials_paths(getattr(fe, "derivatives_json", "") or "")
 
     @staticmethod
     def _reprocess_saved_prefix(fe):
-        """The prefix this file's outputs were written under.
+        """The prefix in this file's session name, which the re-run's
+        autosave writes back to (app.session_path)."""
+        from .study_update_run import saved_prefix
+        return saved_prefix(getattr(fe, "derivatives_json", "") or "")
 
-        Taken from the session JSON's own name, which is the only record of it
-        that does not depend on naming rules that have since changed.
+    @staticmethod
+    def _reprocess_output_prefix(fe):
+        """The prefix this file's outputs were written under, which the
+        re-run writes them back under.
+
+        The session's own name, or the one the analysis gave them where the
+        two disagree (study_update_run.output_prefix). Never recomputed from
+        today's rule: both the rule and the metadata have changed between
+        versions, and a recomputed name forks the results rather than
+        replacing them.
         """
-        name = os.path.basename(getattr(fe, "derivatives_json", "") or "")
-        return name[:-len("_session.json")] \
-            if name.endswith("_session.json") else ""
+        from .study_update_run import output_prefix
+        return output_prefix(getattr(fe, "derivatives_json", "") or "")
 
     # ── finishing ────────────────────────────────────────────────────────────
 
@@ -873,6 +919,11 @@ class ReprocessMixin:
         # its results under the previous study's prefix.
         self._unattended = None
         self._bids_prefix_override = None
+        self._session_prefix_override = None
+        update = getattr(self, "_study_update", None)
+        self._study_update = None
+        self._study_update_resnap = 0
+        self._rerun_detection = None
         try:
             self.enable_inspector.set(
                 getattr(self, "_reprocess_inspector_was", True))
@@ -896,7 +947,7 @@ class ReprocessMixin:
         report_path = self._reprocess_write_report(results)
         counts = RR.summarise(results)
         summary = (
-            f"Re-run finished.\n\n"
+            f"{'Study update' if update else 'Re-run'} finished.\n\n"
             f"    unchanged, marked complete   {counts[RR.UNCHANGED]}\n"
             f"    values changed, for review   {counts[RR.CHANGED]}\n"
             f"    failed, for review           {counts[RR.FAILED]}\n"
@@ -904,13 +955,23 @@ class ReprocessMixin:
             f"    not reached                  {counts[RR.NOT_REACHED]}\n")
         if report_path:
             summary += f"\nChange report: {report_path}"
-        if counts[RR.CHANGED]:
+        if update:
+            summary += self._study_update_finish(update, results)
+        if counts[RR.CHANGED] and update:
+            summary += ("\n\nThe recordings marked for review produced "
+                        "different numbers from the ones already on disk, or "
+                        "need a decision. The change report lists every "
+                        "value that moved; check it before using these "
+                        "results.")
+        elif counts[RR.CHANGED]:
             summary += ("\n\nThe files marked for review produced different "
                         "numbers from the ones already on disk. Some of that "
                         "is the corrected cSP/MEP ratio. Check the report "
                         "before using these results.")
         self.log("\n" + summary)
-        messagebox.showinfo("Re-run finished", summary, parent=self.root)
+        messagebox.showinfo(
+            "Study update finished" if update else "Re-run finished",
+            summary, parent=self.root)
 
         # After the report, not before: the archive is a consequence of the
         # run, and its own summary should not arrive on top of the run's.

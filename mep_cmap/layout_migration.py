@@ -28,7 +28,8 @@ A session JSON's filename carries the prefix its outputs were written under
 files are the session JSON plus every file or folder, anywhere below the
 ``ses-`` folder, whose name starts with ``<prefix>_``. A longer prefix claimed
 by another session in the same folder (``<prefix>_run2``) is that session's,
-not this one's.
+not this one's. A session saved before 1.7.0 may have its outputs under a
+name its own does not begin (session_outputs); those are its too.
 """
 
 from __future__ import annotations
@@ -98,6 +99,21 @@ def legacy_items(session_dir: str, prefix: str) -> list:
     return out
 
 
+def recording_items(session_dir: str, prefix: str) -> list:
+    """:func:`legacy_items` for the session ``<prefix>_session.json``: under
+    its own name, and under the one its outputs are under where that differs
+    (session_outputs.output_prefix). Without the second, outputs named by a
+    different rule from the session's were left behind when it moved, and
+    counted again beside the moved copy."""
+    from .session_outputs import output_prefix
+    items = legacy_items(session_dir, prefix)
+    outp = output_prefix(os.path.join(session_dir, prefix + _SESSION_SUFFIX))
+    if outp and outp != prefix:
+        seen = set(items)
+        items += [p for p in legacy_items(session_dir, outp) if p not in seen]
+    return items
+
+
 def _recording_of(session_json: str) -> str:
     """The recording a session was written for, by file name; "" if unknown."""
     try:
@@ -139,7 +155,7 @@ def archive_legacy_for_recording(source_path: str, metadata, study_root: str,
         sess = os.path.join(legacy_dir, prefix + _SESSION_SUFFIX)
         if _recording_of(sess) != want:
             continue
-        for path in legacy_items(legacy_dir, prefix):
+        for path in recording_items(legacy_dir, prefix):
             try:
                 mtime = os.path.getmtime(path)
             except OSError:
@@ -234,7 +250,9 @@ def plan_migration(study_root: str) -> MigrationPlan:
         target = os.path.join(pdir, rel, DATATYPE)
         claimed = set()
         for prefix in _session_prefixes(sdir):
-            items = legacy_items(sdir, prefix)
+            # Never one file for two sessions, or it would be moved twice.
+            items = [i for i in recording_items(sdir, prefix)
+                     if i not in claimed]
             claimed.update(items)
             rerun = os.path.isfile(long_path(
                 os.path.join(target, prefix + _SESSION_SUFFIX)))

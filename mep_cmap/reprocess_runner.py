@@ -122,11 +122,13 @@ def _describe(changes):
     changes = changes or {}
     cols = sorted(changes.get("flagging_columns")
                   or changes.get("columns") or ())
+    # Reasons for a look that are not a moved value (study_update).
+    notes = " ".join(changes.get("notes") or ())
     if not cols:
-        return "the re-run produced different values."
+        return notes or "the re-run produced different values."
     shown = ", ".join(cols[:4]) + ("…" if len(cols) > 4 else "")
     return (f"the re-run changed {len(cols)} column(s): {shown}. The previous "
-            f"values are in the change report.")
+            f"values are in the change report." + (f" {notes}" if notes else ""))
 
 
 def summarise(results):
